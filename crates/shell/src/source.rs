@@ -33,6 +33,9 @@ fn program(w: &Win, name: &str) -> bool {
 }
 
 fn candidates<'a>(st: &'a State, app: &str) -> Vec<&'a Win> {
+    if tabs::yandex(app) {
+        return st.wins.iter().filter(|w| w.exe.eq_ignore_ascii_case(app)).collect();
+    }
     let windows = st.wins.iter().filter_map(|w| Some((st.owner.get(&w.hwnd)?.as_str(), w.aumid.as_str(), w.exe.as_str())));
     // Chrome sometimes exposes only its generic media id, even for a profile window.
     let owner = media_owner(app, windows.clone()).or_else(|| if app.eq_ignore_ascii_case("Chrome") { media_owner("chrome.exe", windows) } else { None });
@@ -56,16 +59,13 @@ impl App {
         self.source = None;
         self.windows();
         let choices = current(&self.st, revision);
-        if !choices.is_empty() && choices.iter().all(|w| program(w, "chrome.exe")) {
-            let Some(track) = &self.st.track else { return };
+        let Some(track) = &self.st.track else { return };
+        let yandex = tabs::yandex(&track.app);
+        if track.browser_window.is_none() && !choices.is_empty() && (yandex || choices.iter().all(|w| program(w, "chrome.exe"))) {
             let deadline = Instant::now() + Duration::from_millis(800);
-            self.source = Some(Pending {
-                revision,
-                foreground: wins::foreground(),
-                windows: choices.iter().map(|w| (w.hwnd, w.pid)).collect(),
-                result: tabs::find(choices.iter().map(|w| w.hwnd).collect(), track.title.clone(), track.playing, deadline),
-                deadline,
-            });
+            let handles = choices.iter().map(|w| w.hwnd).collect();
+            let result = if yandex { tabs::find_yandex(handles, track.title.clone(), deadline) } else { tabs::find(handles, track.title.clone(), track.playing, deadline) };
+            self.source = Some(Pending { revision, foreground: wins::foreground(), windows: choices.iter().map(|w| (w.hwnd, w.pid)).collect(), result, deadline });
             self.after(Tick::Source, 10);
             return;
         }
@@ -95,7 +95,8 @@ impl App {
 
     fn activate_source(&mut self, revision: u64, tab: Option<tabs::Match>) {
         let choices = current(&self.st, revision);
-        let Some(w) = target(&choices, tab.as_ref().map(|t| t.window)) else { return };
+        let saved = self.st.track.as_ref().and_then(|t| t.browser_window);
+        let Some(w) = target(&choices, saved.or_else(|| tab.as_ref().map(|t| t.window))) else { return };
         let jump = self.st.track.as_ref().is_some_and(|t| spotify(w, &t.app));
         let (h, pid) = (w.hwnd, w.pid);
         if pid == 0 || wins::pid(util::hwnd(h)) != pid {
@@ -103,10 +104,11 @@ impl App {
         }
         self.close(false);
         wins::activate(h);
-        if let Some(t) = tab {
-            if wins::foreground() == h {
-                let _ = t.confirm.send(());
-            }
+        if saved.is_some() {
+            let deadline = Instant::now() + Duration::from_millis(800);
+            let _ = self.to.media.send(smooth_platform::media::Cmd::BrowserSelect { revision, window: h, deadline });
+        } else if let Some(t) = tab {
+            let _ = t.confirm.send(());
         } else if jump {
             keys::spotify_position(h, pid);
         }
@@ -146,8 +148,10 @@ mod tests {
             at: std::time::Instant::now(),
             can_next: false,
             can_prev: false,
+            can_toggle: true,
             can_seek: false,
             sources: 2,
+            browser_window: None,
         });
         assert!(current(&st, 1).is_empty());
         let only = current(&st, 2);

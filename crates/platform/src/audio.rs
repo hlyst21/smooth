@@ -179,7 +179,7 @@ fn sessions(d: &IMMDevice) -> Vec<Session> {
     out
 }
 
-/// Tracks which programs use a microphone.
+/// Tracks which programs use an audio endpoint.
 pub struct Ears {
     e: IMMDeviceEnumerator,
     listener: ComObject<Listener>,
@@ -195,6 +195,12 @@ impl Ears {
     }
     /// Register before reading so we don't miss any events.
     pub fn recording(&mut self) -> Vec<String> {
+        self.active(eCapture)
+    }
+    pub(crate) fn output(&mut self) -> Vec<String> {
+        self.active(eRender)
+    }
+    fn active(&mut self, flow: EDataFlow) -> Vec<String> {
         let (on_new, on_state): (IAudioSessionNotification, IAudioSessionEvents) = (self.listener.to_interface(), self.listener.to_interface());
         let mut out = vec![];
         unsafe {
@@ -202,7 +208,7 @@ impl Ears {
                 let _ = m.UnregisterSessionNotification(&on_new);
                 list.iter().for_each(|c| drop(c.0.UnregisterAudioSessionNotification(&on_state)));
             }
-            let Ok(all) = self.e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return out };
+            let Ok(all) = self.e.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { return out };
             for d in (0..all.GetCount().unwrap_or(0)).filter_map(|i| all.Item(i).ok()) {
                 let Ok(m) = d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
                 let _ = m.RegisterSessionNotification(&on_new);

@@ -159,8 +159,8 @@ fn media(ui: &mut Ui, r: Rect) {
     let hit = rect(top.x - 4.0, top.y, (tw + 8.0).min(top.w + 4.0), top.h);
     open_source(ui, hit, 8.0);
     let mut keys = a.cut_bottom(32.0);
-    let now = t.now();
-    if t.duration > 0.0 {
+    if t.sources > 0 && t.duration > 0.0 {
+        let now = t.now();
         let line = rect(a.x, a.y, a.w, 20.0);
         let bar = rect(line.x, line.cy() - 2.0, line.w, 4.0);
         let v = (now / t.duration) as f32;
@@ -178,7 +178,8 @@ fn media(ui: &mut Ui, r: Rect) {
         ui.right(&countdown(t.duration as i64), keys.cut_right(w), 11.5, 400, c.dim);
     }
     use smooth_platform::media::Cmd;
-    transport_keys(ui, keys, t.playing, t.can_prev.then_some(Cmd::Prev), Some(Cmd::Toggle), t.can_next.then_some(Cmd::Next));
+    let toggle = if t.sources == 0 { Cmd::BrowserToggle { revision: t.revision, playing: t.playing } } else { Cmd::Toggle };
+    transport_keys(ui, keys, t.playing, t.can_prev.then_some(Cmd::Prev), t.can_toggle.then_some(toggle), t.can_next.then_some(Cmd::Next));
 }
 
 pub(super) fn transport_keys(

@@ -536,6 +536,46 @@ fn media_card_targets_the_displayed_source() -> Result<()> {
             assert!(matches!(at(seek.r.cx(), seek.r.cy()).act, Act::Slide(Slide::Seek(revision)) if revision == id));
         })?;
     }
+    for (playing, can_toggle) in [(true, true), (false, true), (true, false)] {
+        let t = st.track.as_mut().unwrap();
+        t.sources = 0;
+        t.revision = 3;
+        t.can_next = false;
+        t.can_prev = false;
+        // Even stale timing data must not expose a seek control for a browser tab.
+        t.can_seek = true;
+        t.playing = playing;
+        t.can_toggle = can_toggle;
+        gfx.offscreen(500, 900, 1.0, |p| {
+            let (w, h) = views::size(&st, &gfx.shared, ctx, &What::Home);
+            let home = view(p, &st, ctx, &What::Home, rect(0., 0., w, h));
+            let commands: Vec<_> = home
+                .spots
+                .iter()
+                .filter_map(|s| match s.act {
+                    Act::Media(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(commands, can_toggle.then_some(Cmd::BrowserToggle { revision: 3, playing }).into_iter().collect::<Vec<_>>());
+            assert!(!home.spots.iter().any(|s| matches!(s.act, Act::Slide(Slide::Seek(_)))));
+        })?;
+    }
+    // Both the progress bar and the clock labels must disappear, including for read-only tracks.
+    let mut card = |sources, duration| {
+        let t = st.track.as_mut().unwrap();
+        t.sources = sources;
+        t.duration = duration;
+        t.playing = false;
+        t.can_toggle = true;
+        t.can_seek = false;
+        gfx.offscreen(500, 900, 1.0, |p| {
+            let (w, h) = views::size(&st, &gfx.shared, ctx, &What::Home);
+            view(p, &st, ctx, &What::Home, rect(0., 0., w, h));
+        })
+    };
+    assert!(card(0, 180.)? == card(0, 0.)?);
+    assert!(card(1, 180.)? != card(1, 0.)?);
     Ok(())
 }
 
@@ -634,8 +674,10 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         at: Instant::now(),
         can_next: true,
         can_prev: true,
+        can_toggle: true,
         can_seek: true,
         sources: 2,
+        browser_window: None,
     });
     let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: name.into(), headphones: h };
     let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), volume, muted, playing: true };
