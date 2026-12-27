@@ -327,6 +327,23 @@ fn mask_key() -> bool {
 fn press(v: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, dwExtraInfo: OURS, ..Default::default() } } }
 }
+/// Go to the playing row in the foreground Spotify desktop window.
+pub fn spotify_position(window: isize, pid: u32) {
+    let chord = [press(VK_MENU, false), press(VK_SHIFT, false), press(VK_J, false), press(VK_J, true), press(VK_SHIFT, true), press(VK_MENU, true)];
+    if crate::wins::pid(crate::util::hwnd(window)) != pid {
+        return;
+    }
+    spotify_if_ready(window, busy() || unsafe { GetAsyncKeyState(VK_J.0 as i32) } < 0, crate::wins::foreground, || unsafe {
+        SendInput(&chord, size_of::<INPUT>() as i32);
+    });
+}
+
+fn spotify_if_ready(window: isize, held: bool, front: impl FnOnce() -> isize, send: impl FnOnce()) {
+    if !held && window != 0 && front() == window {
+        send();
+    }
+}
+
 /// Press Ctrl+V for the user.
 pub fn paste() {
     unsafe {
@@ -450,6 +467,15 @@ mod tests {
         assert_eq!(v[2], Verdict { swallow: false, mask: true, key: Some(Key::Win) });
         assert!(v.iter().all(|v| !v.swallow));
     }
+    #[test]
+    fn spotify_only_sends_once_to_the_foreground_player() {
+        let mut sends = 0;
+        for (active, held) in [(1, true), (2, false), (0, false), (1, false)] {
+            spotify_if_ready(1, held, || active, || sends += 1);
+            assert_eq!(sends, usize::from(active == 1 && !held));
+        }
+    }
+
     #[test]
     fn windows_shortcuts_stay_with_windows() {
         // Win+E, Win+Shift+S

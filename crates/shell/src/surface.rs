@@ -559,6 +559,16 @@ impl Page {
             Poke::Dip => play::dip(&v, 7.0 * up, cx.motion.bounce()),
         }
     }
+    /// Finish any pending wave before moving the whole bar as one visual.
+    pub fn reset_emergence(&self) -> Result<()> {
+        for l in self.sprites.values().filter(|l| l.sprite.magnify) {
+            if let Some((_, p)) = &l.pic {
+                go(&p.visual, h!("Offset.Y"), None, 0.0, None, Duration::ZERO)?;
+                scale(&p.visual, None, 1.0, None, Duration::ZERO)?;
+            }
+        }
+        Ok(())
+    }
     /// The pictures come out one after another, starting at the pointer. `x` is where that is on the page.
     pub fn emerge(&self, cx: &Cx, x: f32, after: Duration) -> Result<()> {
         let down = if cx.st.cfg.bar.edge == Edge::Bottom { 30.0 } else { -30.0 } * cx.scale;

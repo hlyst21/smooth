@@ -129,7 +129,9 @@ impl List<'_, '_, '_> {
     }
     fn choose(&mut self, title: &str, sub: &str, items: &[(String, bool, Act)]) {
         let w = items.iter().map(|i| self.ui.p.measure(&i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
-        let w = (w * items.len() as f32).min((self.a.w - 2.0 * ROW_PAD) * 0.62);
+        let available = self.a.w - 2.0 * ROW_PAD;
+        let limit = if sub.is_empty() { available - self.ui.p.measure(title, 13.5, 400) - 16.0 } else { available * 0.62 };
+        let w = (w * items.len() as f32).min(limit.max(available * 0.62));
         let Some(q) = self.row(title, sub, w) else { return };
         let r = rect(q.right() - w, q.cy() - 17.0, w, 34.0);
         let from = self.ui.out.spots.len();
@@ -150,6 +152,12 @@ impl List<'_, '_, '_> {
         if let Some(q) = self.row(title, sub, w) {
             self.ui.button(rect(q.right() - w, q.cy() - 16.0, w, 32.0), None, label, Kind::Normal, act).detail =
                 [title, sub].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()).collect::<Vec<_>>().join(", ");
+        }
+    }
+    fn range(&mut self, title: &str, value: f32, label: String, slide: Slide) {
+        if let Some(q) = self.row(title, "", 250.0) {
+            self.ui.slider(rect(q.right() - 212.0, q.cy() - 14.0, 140.0, 28.0), value, None, title, slide);
+            self.ui.right(&label, rect(q.right() - 68.0, q.y, 68.0, q.h), 12.5, 400, self.ui.c.text);
         }
     }
     fn field(&mut self, title: &str, sub: &str, f: Field, hint: &str) {
@@ -226,8 +234,21 @@ fn rows(l: &mut List, p: Page) {
                 let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
                 l.ui.slider(r, (cfg.look.tint - 0.3) / 0.65, None, tr("Tint"), Slide::Tint);
             }
-            accent(l);
+            colours(l, false);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
+            let bg = &cfg.look.bar_background;
+            l.section(tr("Bar background"));
+            l.toggle(tr("Full width"), "", bg.enabled, |c| c.look.bar_background.enabled ^= true);
+            if bg.enabled {
+                colours(l, true);
+                l.field("HEX", "", Field::BarColor, &bg.color);
+                l.range(tr("Opacity"), bg.opacity as f32 / 100.0, format!("{}%", bg.opacity), Slide::BarOpacity);
+                if st.bar_blur_available {
+                    l.range(tr("Blur"), bg.blur as f32 / 40.0, format!("{} {}", bg.blur, tr("px")), Slide::BarBlur);
+                } else {
+                    l.note(tr("Blur is unavailable. Check Windows transparency effects."));
+                }
+            }
             l.section(tr("Motion"));
             l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
             l.pick(tr("Speed"), "", picks!(cfg.look.speed, look.speed; tr("Relaxed") => MotionSpeed::Relaxed, tr("Normal") => MotionSpeed::Normal, tr("Snappy") => MotionSpeed::Snappy));
@@ -238,6 +259,11 @@ fn rows(l: &mut List, p: Page) {
             }
         }
         Page::Bar => {
+            l.section(tr("Fullscreen"));
+            l.pick(tr("Return animation"), "", picks!(cfg.bar.fullscreen_return, bar.fullscreen_return; tr("Together") => FullscreenReturn::Together, tr("Instant") => FullscreenReturn::Instant, tr("Wave") => FullscreenReturn::Wave));
+            if cfg.bar.fullscreen_return == FullscreenReturn::Together {
+                l.range(tr("Duration"), (cfg.bar.return_ms - 50) as f32 / 450.0, format!("{} {}", cfg.bar.return_ms, tr("ms")), Slide::ReturnTime);
+            }
             l.section(tr("Position"));
             l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
@@ -470,16 +496,20 @@ fn rows(l: &mut List, p: Page) {
             l.section(smooth_core::APP);
             let u = &st.update;
             let title = format!("{} {}", tr("Version"), Version::own());
-            let last = || u.looked.map_or(String::new(), |t| tr("looked at {}").replace("{}", &st.clock(minutes(t))));
-            match (&u.stage, u.newer()) {
-                (Stage::Fetching(_) | Stage::Ready, _) => drop(l.row(&title, tr("Fetching the new version"), 0.0)),
-                (_, Some(r)) => l.button(&title, &tr("Smooth {} is here").replace("{}", &r.version.to_string()), tr("See what is new"), Act::Open(What::Update)),
-                (Stage::Looking, _) => drop(l.row(&title, tr("Looking for a new version…"), 0.0)),
-                (Stage::Failed(e), _) => l.button(&title, e, tr("Look again"), Act::LookForUpdate),
-                (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("This is the newest version"), last()), tr("Look again"), Act::LookForUpdate),
-                (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
+            if crate::update::ENABLED {
+                let last = || u.looked.map_or(String::new(), |t| tr("looked at {}").replace("{}", &st.clock(minutes(t))));
+                match (&u.stage, u.newer()) {
+                    (Stage::Fetching(_) | Stage::Ready, _) => drop(l.row(&title, tr("Fetching the new version"), 0.0)),
+                    (_, Some(r)) => l.button(&title, &tr("Smooth {} is here").replace("{}", &r.version.to_string()), tr("See what is new"), Act::Open(What::Update)),
+                    (Stage::Looking, _) => drop(l.row(&title, tr("Looking for a new version…"), 0.0)),
+                    (Stage::Failed(e), _) => l.button(&title, e, tr("Look again"), Act::LookForUpdate),
+                    (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("This is the newest version"), last()), tr("Look again"), Act::LookForUpdate),
+                    (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
+                }
+                l.toggle(tr("Look for new versions"), tr("Asks GitHub a few times a day; nothing is installed by itself"), cfg.general.updates, |c| c.general.updates ^= true);
+            } else {
+                let _ = l.row(&title, "", 0.0);
             }
-            l.toggle(tr("Look for new versions"), tr("Asks GitHub a few times a day; nothing is installed by itself"), cfg.general.updates, |c| c.general.updates ^= true);
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
         }
@@ -489,12 +519,12 @@ fn rows(l: &mut List, p: Page) {
 /// Limits from anywhere, in the format of `usage::own`.
 const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
 
-fn accent(l: &mut List) {
+fn colours(l: &mut List, bar: bool) {
     let st = l.ui.st;
-    let cur = st.cfg.look.accent.clone();
-    let Some(q) = l.row(tr("Accent"), tr("Automatic follows the wallpaper"), 321.0) else { return };
+    let (title, hint, cur) = if bar { (tr("Colour"), "", &st.cfg.look.bar_background.color) } else { (tr("Accent"), tr("Automatic follows the wallpaper"), &st.cfg.look.accent) };
+    let Some(q) = l.row(title, hint, 321.0) else { return };
     let c = l.ui.c;
-    let choices = ["", "windows", "#7aa2f7", "#a78bfa", "#f472b6", "#fb7185", "#fb923c", "#facc15", "#4ade80", "#2dd4bf"];
+    let choices = [if bar { "#202020" } else { "" }, if bar { "#ffffff" } else { "windows" }, "#7aa2f7", "#a78bfa", "#f472b6", "#fb7185", "#fb923c", "#facc15", "#4ade80", "#2dd4bf"];
     let mut x = q.right();
     for hex in choices.iter().rev() {
         let r = rect(x - 28.0, q.cy() - 13.0, 26.0, 26.0);
@@ -519,7 +549,7 @@ fn accent(l: &mut List) {
             "windows" => tr("As in Windows"),
             _ => hex,
         };
-        l.ui.spot(r, name, 13.0, Act::Set(Rc::new(move |c| c.look.accent = v.clone()))).role = Role::Radio(*hex == cur);
+        l.ui.spot(r, name, 13.0, Act::Set(Rc::new(move |c| if bar { c.look.bar_background.color = v.clone() } else { c.look.accent = v.clone() }))).role = Role::Radio(*hex == cur);
     }
 }
 

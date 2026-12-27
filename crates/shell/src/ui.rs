@@ -172,6 +172,19 @@ pub struct Out {
     pub edits: Vec<(Field, Rect, f32)>,
 }
 
+impl Spot {
+    pub fn matches_press(&self, label: &str, source: Option<u64>) -> bool {
+        self.label == label && self.source_revision() == source
+    }
+
+    pub fn source_revision(&self) -> Option<u64> {
+        match self.act {
+            Act::OpenSource(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 pub struct Ui<'a, 'p> {
     pub p: &'a mut Painter<'p>,
     pub st: &'a State,

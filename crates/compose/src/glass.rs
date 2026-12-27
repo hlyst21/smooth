@@ -110,6 +110,26 @@ pub struct Glass {
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
 
+/// A rectangular bar with a separate tint. At zero blur the desktop shows through directly.
+pub fn bar_background(c: &Compositor, area: Rect, color: Color, sigma: f32) -> Result<(SpriteVisual, bool)> {
+    let bar = c.CreateSpriteVisual()?;
+    bar.SetSize(Vector2 { X: area.w, Y: area.h })?;
+    bar.SetOffset(Vector3 { X: area.x, Y: area.y, Z: 0.0 })?;
+    let blur = || -> Result<()> {
+        let src = CompositionEffectSourceParameter::Create(h!("desktop"))?;
+        let fx = Effect::blur(src.cast()?, sigma);
+        let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
+        brush.SetSourceParameter(h!("desktop"), &c.CreateHostBackdropBrush()?)?;
+        bar.SetBrush(&brush)
+    };
+    let available = sigma == 0.0 || blur().is_ok();
+    let tint = c.CreateSpriteVisual()?;
+    tint.SetSize(bar.Size()?)?;
+    tint.SetBrush(&c.CreateColorBrushWithColor(ui_color(color))?)?;
+    bar.Children()?.InsertAtTop(&tint)?;
+    Ok((bar, available))
+}
+
 impl Glass {
     pub fn new(gfx: &Rc<Gfx>, overlay: (f32, f32)) -> Result<Glass> {
         let c = &gfx.compositor;

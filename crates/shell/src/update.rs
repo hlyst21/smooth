@@ -2,6 +2,7 @@
 //! stays next to it, and that old program watches over the first seconds of the new one: if it does not
 //! start, everything goes back to how it was.
 use crate::jobs::{Link, Msg};
+use crate::state::{Stage, Update};
 use crate::{guard, win};
 use smooth_core::i18n::tr;
 use smooth_core::release::{self, Memory, Release, LARGEST, REPO};
@@ -13,6 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
+
+/// Official releases would overwrite this local build, even with an old profile.
+pub const ENABLED: bool = false;
 
 /// What came of looking for a new version.
 pub enum Answer {
@@ -53,7 +57,24 @@ fn gh(args: &[&str]) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
-pub fn look(link: &Link) {
+impl Update {
+    pub fn check_on_tick(&self, link: &Link, automatic: bool) -> bool {
+        automatic && !self.busy() && look(link)
+    }
+
+    pub fn check_now(&mut self, link: &Link) -> bool {
+        if self.busy() || !look(link) {
+            return false;
+        }
+        self.stage = Stage::Looking;
+        true
+    }
+}
+
+fn look(link: &Link) -> bool {
+    if !ENABLED {
+        return false;
+    }
     let link = link.clone();
     thread("update", move || {
         let path = format!("repos/{REPO}/releases/latest");
@@ -66,10 +87,14 @@ pub fn look(link: &Link) {
             Err(_) => Answer::Silence,
         }));
     });
+    true
 }
 
 /// Fetch it and put it in place. When that has worked, this program only has to end.
 pub fn fetch(link: &Link, r: Release, trial: bool) {
+    if !ENABLED {
+        return;
+    }
     let link = link.clone();
     thread("update", move || {
         let done = bytes(&link, &r).and_then(|b| replace(&exe(), &b, &r, trial));
@@ -99,6 +124,13 @@ fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
 }
 
 fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), String> {
+    if !ENABLED {
+        return Err(tr("Self-update disabled").into());
+    }
+    replace_file(exe, bytes, r, trial)
+}
+
+fn replace_file(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), String> {
     let (new, old) = (new(exe), old(exe));
     let write = || {
         use std::io::Write;
@@ -159,6 +191,9 @@ fn wait(p: &mut Child, time: Duration) -> Option<bool> {
 /// The old program, started under its new name: wait for the running copy to end, start the new one,
 /// and take its place again if it ends badly or never gets anywhere.
 pub fn hand_over(pid: u32, version: &str, args: &[String]) {
+    if !ENABLED {
+        return;
+    }
     if !guard::ended(pid, Duration::from_secs(20)) {
         smooth_platform::wins::end(pid);
     }
@@ -194,6 +229,43 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::TryRecvError;
+
+    #[test]
+    fn local_build_does_not_start_update_workers() {
+        let (link, rx) = Link::new(0);
+        let mut state = Update::default();
+        // Even a stale recurring tick with automatic checks enabled must not rearm.
+        assert!(!state.check_on_tick(&link, true));
+        assert!(!state.check_on_tick(&link, true));
+        assert!(!state.check_now(&link));
+        assert_eq!(state.stage, Stage::Rest);
+        assert!(state.newer().is_none());
+        let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
+        state.release = Some(r.clone());
+        assert!(state.newer().is_none());
+        fetch(&link, r, false);
+        drop(link);
+        // A running worker would still hold a sender, a finished one would have sent a message.
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn local_build_rejects_replacement_before_staging() {
+        let dir = std::env::temp_dir().join(format!("smooth-local-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("smooth.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let bytes = std::fs::read(&exe).unwrap();
+        let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: bytes.len() as u64, sum: sha256(&bytes), page: String::new() };
+        std::fs::write(new(&exe), b"untouched").unwrap();
+        assert_eq!(replace(&exe, &bytes, &r, false).unwrap_err(), "Self-update disabled");
+        assert_eq!(std::fs::read(new(&exe)).unwrap(), b"untouched");
+        assert!(std::fs::read(&exe).unwrap() == bytes);
+        assert!(!old(&exe).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn names_of_the_files() {
         let exe = Path::new(r"C:\Some.folder\smooth.exe");
@@ -225,7 +297,7 @@ mod tests {
         let exe = dir.join("smooth.exe");
         std::fs::write(&exe, "the old one").unwrap();
         let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
-        assert!(replace(&exe, b"not a program", &r, false).is_err());
+        assert!(replace_file(&exe, b"not a program", &r, false).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the old one");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();

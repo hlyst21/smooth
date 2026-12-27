@@ -112,6 +112,7 @@ pub enum Field {
     /// A file or address with limits.
     Limits,
     Name,
+    BarColor,
     Font,
     Filter,
     /// The search in what was copied.
@@ -123,8 +124,11 @@ pub enum Slide {
     Volume,
     Brightness(isize),
     App(String),
-    Seek,
+    Seek(u64),
     Tint,
+    BarOpacity,
+    BarBlur,
+    ReturnTime,
     IconSize,
 }
 
@@ -174,6 +178,7 @@ pub enum Act {
     ShowDesktop,
     CloseWindow(isize),
     Media(os::media::Cmd),
+    OpenSource(u64),
     Timer(i64),
     Focus,
     TimerPause,
@@ -305,7 +310,7 @@ pub enum Stage {
 impl Update {
     /// A version newer than this one.
     pub fn newer(&self) -> Option<&Release> {
-        self.release.as_ref().filter(|r| r.version > Version::own())
+        self.release.as_ref().filter(|r| crate::update::ENABLED && r.version > Version::own())
     }
     pub fn busy(&self) -> bool {
         matches!(self.stage, Stage::Fetching(_) | Stage::Ready)
@@ -348,6 +353,7 @@ pub enum Pill {
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
+    pub bar_blur_available: bool,
     pub pal: Palette,
     /// Taken from the wallpaper.
     pub accent: Color,
@@ -444,6 +450,7 @@ impl State {
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
             look,
+            bar_blur_available: true,
             accent,
             now,
             user: String::new(),

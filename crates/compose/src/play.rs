@@ -60,6 +60,20 @@ impl Carrier {
     }
 }
 
+/// Translate the whole bar on one timeline, without spring overshoot.
+pub fn slide_in(bars: &ContainerVisual, dy: f32, time: Duration) -> Result<()> {
+    bars.SetOffset(Vector3::default())?;
+    if time.is_zero() {
+        return Ok(());
+    }
+    let c = bars.Compositor()?;
+    let animation = c.CreateScalarKeyFrameAnimation()?;
+    animation.InsertKeyFrame(0.0, dy)?;
+    animation.InsertKeyFrameWithEasingFunction(1.0, 0.0, &crate::glass::ease(&c)?)?;
+    animation.SetDuration(span(time))?;
+    bars.StartAnimation(h!("Offset.Y"), &animation)
+}
+
 /// Leave the ground and land again, `up` pixels high, squashed a little on both occasions.
 /// The centre point of the visual is where it stands.
 pub fn hop(v: &Visual, up: f32, time: Duration) -> Result<()> {

@@ -485,6 +485,60 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
     Ok((pw, ph, px))
 }
 
+#[test]
+fn media_card_targets_the_displayed_source() -> Result<()> {
+    use os::media::Cmd;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let _queue =
+        unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+    let gfx = Gfx::new()?;
+    let mut st = demo(true, None, None);
+    st.code = None;
+    let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+    let mut pressed: Option<(String, Option<u64>)> = None;
+    for id in [1, 2] {
+        if id == 2 {
+            st.cover = None;
+            let t = st.track.as_mut().unwrap();
+            t.cover = None;
+            t.revision = id;
+        }
+        gfx.offscreen(500, 900, 1.0, |p| {
+            let pill = view(p, &st, ctx, &What::Island(Island::Pill), rect(0., 0., 250., 40.));
+            assert!(matches!(pill.spots[0].act, Act::Toggle(What::Home)));
+            let (w, h) = views::size(&st, &gfx.shared, ctx, &What::Home);
+            let home = view(p, &st, ctx, &What::Home, rect(0., 0., w, h));
+            let spots = &home.spots;
+            let sources: Vec<_> = spots.iter().filter(|s| s.source_revision().is_some()).collect();
+            assert_eq!(sources.len(), 2);
+            let (cover, text) = (sources[0], sources[1]);
+            assert_eq!(cover.source_revision(), Some(id));
+            assert_eq!(text.source_revision(), Some(id));
+            assert_eq!(cover.label, text.label);
+            assert_eq!(cover.detail, text.detail);
+            assert_eq!(text.detail, st.track.as_ref().unwrap().title);
+            for s in &sources {
+                assert!(s.matches_press(&s.label, Some(id)));
+                if let Some((label, revision)) = &pressed {
+                    assert!(!s.matches_press(label, *revision));
+                }
+            }
+            pressed = Some((cover.label.clone(), cover.source_revision()));
+            let at = |x, y| spots.iter().rev().find(|s| s.r.contains(x, y)).unwrap();
+            for dy in [10., 30.] {
+                assert_eq!(at(text.r.x + 6., text.r.y + dy).source_revision(), Some(id));
+            }
+            for cmd in [Cmd::Other, Cmd::Prev, Cmd::Toggle, Cmd::Next] {
+                let s = spots.iter().find(|s| matches!(s.act, Act::Media(c) if c == cmd)).unwrap();
+                assert!(matches!(at(s.r.cx(), s.r.cy()).act, Act::Media(c) if c == cmd));
+            }
+            let seek = spots.iter().find(|s| matches!(s.act, Act::Slide(Slide::Seek(_)))).unwrap();
+            assert!(matches!(at(seek.r.cx(), seek.r.cy()).act, Act::Slide(Slide::Seek(revision)) if revision == id));
+        })?;
+    }
+    Ok(())
+}
+
 /// A made-up day, so that every view has something to show.
 fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
@@ -569,6 +623,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let tint = smooth_core::color::accent(&cover.rgba());
     st.cover = Some((cover.clone(), Bitmap::new(96, 96, cover.bgra.clone()), tint));
     st.track = Some(os::media::Track {
+        revision: 1,
         app: "MSEdge".into(),
         title: "Northern Lights".into(),
         artist: "The Quiet Hours".into(),

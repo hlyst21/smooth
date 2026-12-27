@@ -139,7 +139,9 @@ impl App {
                 self.after(Tick::Windows, 200);
             }
 
+            Act::OpenSource(revision) => self.open_source(revision),
             Act::Media(c) => {
+                self.source = None;
                 if c == media::Cmd::Toggle {
                     // Do not wait for the player to answer.
                     if let Some(t) = &mut self.st.track {
@@ -607,7 +609,7 @@ impl App {
                     self.say(tr("There is no such file"), &from);
                 }
             }
-            Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::BarColor | Field::Name | Field::Font | Field::Github => self.set_field(None),
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -615,6 +617,10 @@ impl App {
         let Some(f) = self.st.field else { return };
         let t = self.st.draft(f).trim().to_string();
         match f {
+            Field::BarColor => {
+                self.set(|c| c.look.bar_background.set_color(&t));
+                self.st.drafts.insert(f, TextBox::new(&self.st.cfg.look.bar_background.color));
+            }
             Field::Name => self.set(|c| c.general.name = t),
             Field::Font => self.set(|c| c.look.font = t),
             Field::Github => {

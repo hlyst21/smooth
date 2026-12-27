@@ -27,6 +27,7 @@ pub enum Grab {
         slot: Slot,
         place: Place,
         label: String,
+        source: Option<u64>,
         button: Button,
         x: f32,
         y: f32,
@@ -393,7 +394,8 @@ impl App {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
+                let source = spot.source_revision();
+                Grab::Press { win: h, slot, place, label: spot.label.clone(), source, button, x, y, drag: spot.drag.clone(), take: spot.take }
             }
         };
     }
@@ -431,13 +433,13 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press { win, slot, place, label, button: b, .. } if win == h && b == button => {
+            Grab::Press { win, slot, place, label, source, button: b, .. } if win == h && b == button => {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label {
+                if hit != Some((slot, Some(place))) || !spot.matches_press(&label, source) {
                     return;
                 }
                 let at = At { monitor, slot, from, x, y };
@@ -473,7 +475,12 @@ impl App {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
             }
-            Grab::Slide(s, ..) => self.slide_end(&s),
+            Grab::Slide(s, r, thick) => {
+                if matches!(s, Slide::Seek(_)) {
+                    self.slide(&s, r, thick, x);
+                }
+                self.slide_end(&s);
+            }
             Grab::App(id, _) => self.drop_app(n, &id),
             Grab::Island(..) => {
                 self.shown.held = None;
@@ -543,20 +550,25 @@ impl App {
                 let _ = self.to.light.send(smooth_platform::power::Cmd::Set(*m, v));
                 self.dirty |= topic::SOUND;
             }
-            Slide::Seek => {
-                if let Some(t) = &mut self.st.track {
+            Slide::Seek(id) => {
+                if let Some(t) = self.st.track.as_mut().filter(|t| t.revision == *id && t.can_seek) {
                     (t.position, t.at) = (t.duration * v as f64, Instant::now());
                     self.dirty |= topic::MEDIA;
                 }
             }
+            Slide::BarOpacity => self.set(|c| c.look.bar_background.opacity = (100.0 * v).round() as u8),
+            Slide::BarBlur => self.set(|c| c.look.bar_background.blur = (40.0 * v).round() as u8),
+            Slide::ReturnTime => self.set(|c| c.bar.return_ms = 50 + (45.0 * v).round() as u16 * 10),
             Slide::Tint => self.set(|c| c.look.tint = 0.3 + 0.65 * v),
             Slide::IconSize => self.set(|c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
         }
     }
     fn slide_end(&mut self, s: &Slide) {
         // A song is moved once, when the finger lifts.
-        if let (Slide::Seek, Some(t)) = (s, &self.st.track) {
-            let _ = self.to.media.send(smooth_platform::media::Cmd::Seek(t.position));
+        if let (Slide::Seek(id), Some(t)) = (s, &self.st.track) {
+            if t.revision == *id && t.can_seek {
+                let _ = self.to.media.send(smooth_platform::media::Cmd::Seek { revision: *id, position: t.position });
+            }
         }
     }
 

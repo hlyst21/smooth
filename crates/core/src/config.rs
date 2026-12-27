@@ -16,6 +16,7 @@ macro_rules! choice {
 }
 
 choice!(Edge { Bottom, Top });
+choice!(FullscreenReturn { Instant, Together, Wave });
 choice!(
     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
     /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
@@ -166,7 +167,48 @@ pub struct General {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct BarBackground {
+    pub enabled: bool,
+    pub color: String,
+    pub opacity: u8,
+    pub blur: u8,
+}
+
+impl Default for BarBackground {
+    fn default() -> Self {
+        Self { enabled: false, color: "#202020".into(), opacity: 65, blur: 12 }
+    }
+}
+
+impl BarBackground {
+    fn valid(text: &str) -> bool {
+        let hex = text.strip_prefix('#').unwrap_or(text);
+        hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    pub fn set_color(&mut self, text: &str) {
+        if Self::valid(text) {
+            self.color = text.into();
+            self.normalize();
+        }
+    }
+
+    fn normalize(&mut self) {
+        if !Self::valid(&self.color) {
+            self.color = Self::default().color;
+        } else {
+            if !self.color.starts_with('#') {
+                self.color.insert(0, '#');
+            }
+            self.color.make_ascii_lowercase();
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Look {
+    pub bar_background: BarBackground,
     pub theme: Theme,
     pub glass: Glass,
     /// 0.3 (clear) – 0.95 (nearly solid).
@@ -183,6 +225,8 @@ pub struct Look {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
+    pub fullscreen_return: FullscreenReturn,
+    pub return_ms: u16,
     pub edge: Edge,
     pub order: Vec<Island>,
     pub all_screens: bool,
@@ -326,6 +370,7 @@ impl Default for Look {
             theme: Theme::Auto,
             glass: Glass::Live,
             tint: 0.62,
+            bar_background: BarBackground::default(),
             accent: String::new(),
             font: String::new(),
             style: MotionStyle::Springy,
@@ -339,6 +384,8 @@ impl Default for Bar {
     fn default() -> Self {
         use Island::*;
         Self {
+            fullscreen_return: FullscreenReturn::default(),
+            return_ms: 180,
             edge: Edge::Bottom,
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
             all_screens: true,
@@ -455,6 +502,11 @@ impl Config {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
             }
         }
+        self.bar.return_ms = self.bar.return_ms.clamp(50, 500);
+        let bg = &mut self.look.bar_background;
+        bg.opacity = bg.opacity.min(100);
+        bg.blur = bg.blur.min(40);
+        bg.normalize();
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
@@ -480,6 +532,44 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bar_background_round_trip() {
+        let mut c = Config::parse("[look]\ntint = 0.5");
+        assert!(!c.look.bar_background.enabled);
+        assert_eq!(c.look.tint, 0.5);
+        let bg = &mut c.look.bar_background;
+        bg.enabled = true;
+        bg.set_color("ABCdef");
+        for bad in ["#fff", "##abcdef", "+aabbc", "12345z"] {
+            bg.set_color(bad);
+            assert_eq!(bg.color, "#abcdef");
+        }
+        for opacity in [0, 50, 100, 101] {
+            c.look.bar_background.opacity = opacity;
+            c.look.bar_background.blur = 45;
+            let saved = Config::parse(&toml::to_string(&c).unwrap());
+            assert_eq!(saved.look.bar_background.opacity, opacity.min(100));
+            assert_eq!(saved.look.bar_background.blur, 40);
+            assert_eq!(saved.look.bar_background.color, "#abcdef");
+            assert!(saved.look.bar_background.enabled);
+        }
+    }
+
+    #[test]
+    fn fullscreen_return_round_trip() {
+        let mut c = Config::parse("[bar]\nedge = 'top'");
+        assert_eq!(Config::default().bar.fullscreen_return, FullscreenReturn::Instant);
+        assert_eq!(c.bar.fullscreen_return, FullscreenReturn::Instant);
+        assert_eq!(c.bar.edge, Edge::Top);
+        for &mode in FullscreenReturn::ALL {
+            c.bar.fullscreen_return = mode;
+            c.bar.return_ms = 240;
+            assert_eq!(Config::parse(&toml::to_string(&c).unwrap()).bar, c.bar);
+        }
+        assert_eq!(Config::parse("[bar]\nreturn_ms=1").bar.return_ms, 50);
+        assert_eq!(Config::parse("[bar]\nreturn_ms=999").bar.return_ms, 500);
+    }
+
     #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
         let mut c = Config::parse("[bar]\nmagnify = false");

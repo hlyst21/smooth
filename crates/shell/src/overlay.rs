@@ -9,7 +9,7 @@ use crate::win;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
-use smooth_core::config::{Edge, Island};
+use smooth_core::config::{Edge, FullscreenReturn, Island};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use smooth_platform::taskbar::Strip;
@@ -77,6 +77,27 @@ pub enum Side {
     Gone,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transition {
+    HideNow,
+    Return(Duration),
+    Wave,
+}
+
+fn transition(bar: &smooth_core::config::Bar, covered: bool, uncovered: bool, side: Side, reduced: bool) -> Transition {
+    if covered && side == Side::Gone {
+        return Transition::HideNow;
+    }
+    if uncovered && side == Side::Here {
+        return match bar.fullscreen_return {
+            FullscreenReturn::Instant => Transition::Return(Duration::ZERO),
+            FullscreenReturn::Together => Transition::Return(if reduced { Duration::ZERO } else { Duration::from_millis(bar.return_ms.into()) }),
+            FullscreenReturn::Wave => Transition::Wave,
+        };
+    }
+    Transition::Wave
+}
+
 /// What decides about that.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Scene {
@@ -139,6 +160,8 @@ pub struct Overlay {
     _target: DesktopWindowTarget,
     /// The islands, and what opens above them.
     bars: ContainerVisual,
+    background: Option<SpriteVisual>,
+    pub blur_available: bool,
     panels: ContainerVisual,
     touch: Touch,
     style: GlassStyle,
@@ -208,6 +231,8 @@ impl Overlay {
             gfx: gfx.clone(),
             _target: target,
             bars,
+            background: None,
+            blur_available: true,
             panels,
             touch,
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
@@ -259,6 +284,7 @@ impl Overlay {
 
     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
+        self.rebuild_background(st)?;
         let backdrop = match wall {
             _ if solid => Backdrop::Solid,
             Some(b) => {
@@ -277,6 +303,27 @@ impl Overlay {
             s.redo(&cx, &self.style)?;
         }
         self.target = None;
+        Ok(())
+    }
+
+    fn rebuild_background(&mut self, st: &State) -> Result<()> {
+        if let Some(old) = self.background.take() {
+            self.bars.Children()?.Remove(&old)?;
+        }
+        let bg = &st.cfg.look.bar_background;
+        self.blur_available = st.look.transparency && smooth_platform::util::win11();
+        if bg.enabled {
+            let h = (layout::STRIP * self.scale).round();
+            let y = if st.cfg.bar.edge == Edge::Top { 0.0 } else { self.m.h as f32 - h };
+            let area = rect(0.0, y, self.m.w as f32, h);
+            let tint = smooth_core::color::Color::parse(&bg.color).unwrap_or(st.pal.solid).alpha(bg.opacity as f32 / 100.0);
+            let blur = if self.blur_available { bg.blur as f32 * self.scale } else { 0.0 };
+            let (bar, available) = smooth_compose::glass::bar_background(&self.gfx.compositor, area, tint, blur)?;
+            self.blur_available &= available;
+            bar.SetIsVisible(self.side == Side::Here)?;
+            self.bars.Children()?.InsertAtBottom(&bar)?;
+            self.background = Some(bar);
+        }
         Ok(())
     }
 
@@ -751,7 +798,7 @@ impl Overlay {
     }
 
     /// Step aside, or come back. `from`: where along the bar the pointer is, if it is on this screen.
-    pub fn step_aside(&mut self, st: &State, motion: Motion, side: Side, from: Option<f32>) {
+    pub fn step_aside(&mut self, st: &State, motion: Motion, side: Side, from: Option<f32>, left_fullscreen: bool) {
         let was = std::mem::replace(&mut self.side, side);
         if was == side {
             return;
@@ -761,7 +808,35 @@ impl Overlay {
             self.unseen |= !was.shows(Island::Pill) && self.alone != alone;
             self.alone = alone;
         }
-        let time = self.carry(st, motion, from, |i| Some(side.shows(i)).filter(|on| *on != was.shows(i)));
+        let movement = transition(&st.cfg.bar, self.kept_off, left_fullscreen, side, motion.reduced);
+        if movement == Transition::HideNow {
+            // Hide the entire output before changing any of its layers.
+            self.hide_now();
+        }
+        if let Some(bar) = &self.background {
+            let _ = bar.SetIsVisible(side == Side::Here);
+        }
+        let _ = self.bars.StopAnimation(h!("Offset.Y"));
+        if movement == Transition::HideNow {
+            for (_, carrier) in &self.carriers {
+                let _ = carrier.stow();
+            }
+            self.mask(st);
+            return;
+        }
+        let time = if let Transition::Return(duration) = movement {
+            for (_, c) in &self.carriers {
+                let _ = c.enter(Away { x: 0.0, y: 0.0, scale: 1.0 }, None, Duration::ZERO, Duration::ZERO);
+            }
+            if let Some((_, apps)) = self.bar.iter().find(|(i, _)| *i == Island::Apps) {
+                let _ = apps.page.reset_emergence();
+            }
+            let dy = (layout::STRIP + layout::MARGIN) * self.scale * if st.cfg.bar.edge == Edge::Bottom { 1.0 } else { -1.0 };
+            let _ = smooth_compose::play::slide_in(&self.bars, dy, duration);
+            duration
+        } else {
+            self.carry(st, motion, from, |i| Some(side.shows(i)).filter(|on| *on != was.shows(i)))
+        };
         if side == Side::Gone {
             // Gone from the screen altogether, so the system can hand it to the video or the game.
             self.hide_at = Some(Instant::now() + time + Duration::from_millis(60));
@@ -773,6 +848,10 @@ impl Overlay {
         }
         self.mask(st);
     }
+    fn hide_now(&mut self) {
+        self.hide_at = None;
+        win::visible(self.show, false);
+    }
     fn wake(&mut self) {
         self.hide_at = None;
         win::visible(self.show, true);
@@ -780,10 +859,15 @@ impl Overlay {
         win::raise(self.input);
     }
     /// Leave the edge to what is full screen: neither the pointer nor clicks end up with us there.
-    pub fn keep_off(&mut self, st: &State, on: bool) {
-        if std::mem::replace(&mut self.kept_off, on) != on {
+    pub fn keep_off(&mut self, st: &State, on: bool) -> bool {
+        let was = std::mem::replace(&mut self.kept_off, on);
+        if was != on {
+            if on && self.side == Side::Gone && self.hide_at.is_some() {
+                self.hide_now();
+            }
             self.mask(st);
         }
+        was && !on
     }
     /// The pointer touches the edge where the bar is hidden: answer at once.
     pub fn touched(&mut self, st: &State, motion: Motion, x: f32) {
@@ -914,8 +998,7 @@ impl Overlay {
         });
         soon(self.fading_drags.iter().map(|f| f.1).min());
         if self.hide_at.is_some_and(|t| now >= t) {
-            self.hide_at = None;
-            win::visible(self.show, false);
+            self.hide_now();
         }
         soon(self.hide_at);
         next
@@ -985,6 +1068,32 @@ mod tests {
         assert_eq!(plan_thumbs(&a, false, None, &[], t0 + Duration::from_secs(5), delay), ThumbPlan::Wait(t0 + Duration::from_secs(5) + delay));
         assert_eq!(plan_thumbs(&[], false, Some(t0 + delay), &a, t0, delay), ThumbPlan::Clear);
     }
+    #[test]
+    fn only_the_uncovered_screen_returns_together() {
+        let mut bar = smooth_core::config::Bar::default();
+        for side in [Side::Pill, Side::Panel, Side::Gone] {
+            assert_eq!(transition(&bar, false, true, side, false), Transition::Wave);
+        }
+        assert_eq!(transition(&bar, false, false, Side::Here, false), Transition::Wave);
+        assert_eq!(transition(&bar, false, true, Side::Here, false), Transition::Return(Duration::ZERO));
+        bar.fullscreen_return = FullscreenReturn::Together;
+        assert_eq!(transition(&bar, false, true, Side::Here, false), Transition::Return(Duration::from_millis(180)));
+        assert_eq!(transition(&bar, false, true, Side::Here, true), Transition::Return(Duration::ZERO));
+        bar.fullscreen_return = FullscreenReturn::Wave;
+        assert_eq!(transition(&bar, false, true, Side::Here, false), Transition::Wave);
+    }
+
+    #[test]
+    fn fullscreen_hides_the_whole_bar_but_not_volume_or_autohide() {
+        let mut bar = smooth_core::config::Bar::default();
+        for &mode in FullscreenReturn::ALL {
+            bar.fullscreen_return = mode;
+            assert_eq!(transition(&bar, true, false, Side::Gone, false), Transition::HideNow);
+            assert_eq!(transition(&bar, true, false, Side::Pill, false), Transition::Wave);
+            assert_eq!(transition(&bar, false, false, Side::Gone, false), Transition::Wave);
+        }
+    }
+
     #[test]
     fn floating_panels_leave_their_islands_in_place() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
