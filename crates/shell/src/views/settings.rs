@@ -494,6 +494,7 @@ fn rows(l: &mut List, p: Page) {
         }
         Page::About => {
             l.section(smooth_core::APP);
+            l.note(smooth_core::release::REPO);
             let u = &st.update;
             let title = format!("{} {}", tr("Version"), Version::own());
             if crate::update::ENABLED {

@@ -15,8 +15,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
 
-/// Official releases would overwrite this local build, even with an old profile.
-pub const ENABLED: bool = false;
+/// Local builds stay protected even if an existing profile requests updates.
+pub const ENABLED: bool = cfg!(feature = "fork-updates");
 
 /// What came of looking for a new version.
 pub enum Answer {
@@ -229,8 +229,10 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "fork-updates"))]
     use std::sync::mpsc::TryRecvError;
 
+    #[cfg(not(feature = "fork-updates"))]
     #[test]
     fn local_build_does_not_start_update_workers() {
         let (link, rx) = Link::new(0);
@@ -241,7 +243,7 @@ mod tests {
         assert!(!state.check_now(&link));
         assert_eq!(state.stage, Stage::Rest);
         assert!(state.newer().is_none());
-        let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
+        let r = Release { version: release::Version(9, 9, 9, 1), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
         state.release = Some(r.clone());
         assert!(state.newer().is_none());
         fetch(&link, r, false);
@@ -250,6 +252,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
     }
 
+    #[cfg(not(feature = "fork-updates"))]
     #[test]
     fn local_build_rejects_replacement_before_staging() {
         let dir = std::env::temp_dir().join(format!("smooth-local-{}", std::process::id()));
@@ -257,13 +260,29 @@ mod tests {
         let exe = dir.join("smooth.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
         let bytes = std::fs::read(&exe).unwrap();
-        let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: bytes.len() as u64, sum: sha256(&bytes), page: String::new() };
+        let r = Release { version: release::Version(9, 9, 9, 1), notes: vec![], url: String::new(), api: String::new(), size: bytes.len() as u64, sum: sha256(&bytes), page: String::new() };
         std::fs::write(new(&exe), b"untouched").unwrap();
         assert_eq!(replace(&exe, &bytes, &r, false).unwrap_err(), "Self-update disabled");
         assert_eq!(std::fs::read(new(&exe)).unwrap(), b"untouched");
         assert!(std::fs::read(&exe).unwrap() == bytes);
         assert!(!old(&exe).exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "fork-updates")]
+    #[test]
+    fn public_build_only_offers_newer_revisions() {
+        let own = release::Version::own();
+        let mut state = Update::default();
+        let mut r = Release { version: own, notes: vec![], url: String::new(), api: String::new(), size: 1, sum: String::new(), page: String::new() };
+        state.release = Some(r.clone());
+        assert!(state.newer().is_none());
+        r.version.3 += 1;
+        state.release = Some(r.clone());
+        assert_eq!(state.newer(), Some(&r));
+        r.version.3 = 0;
+        state.release = Some(r);
+        assert!(state.newer().is_none());
     }
 
     #[test]
@@ -296,7 +315,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("smooth.exe");
         std::fs::write(&exe, "the old one").unwrap();
-        let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
+        let r = Release { version: release::Version(9, 9, 9, 1), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
         assert!(replace_file(&exe, b"not a program", &r, false).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the old one");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
