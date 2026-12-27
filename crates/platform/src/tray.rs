@@ -27,6 +27,7 @@ pub struct Icon {
     pub hidden: bool,
     callback: u32,
     version: u32,
+    recovered_pid: Option<u32>,
 }
 
 impl Icon {
@@ -149,6 +150,13 @@ const SETVERSION: u32 = 4;
 
 /// Apply a request. Returns whether the list changed, or `None` if there was no such icon.
 fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>, removed: impl FnOnce(Icon)) -> Option<bool> {
+    // A real registration supersedes our startup snapshot even if it uses
+    // a different UID or a GUID. Leave other live icons on this HWND alone.
+    let previous_len = list.len();
+    if r.what == ADD {
+        list.retain(|i| i.hwnd != r.hwnd || i.recovered_pid.is_none());
+    }
+    let replaced = list.len() != previous_len;
     let by_guid = r.flags & NIF_GUID.0 != 0 && r.guid != 0;
     let guid = if by_guid { r.guid } else { 0 };
     let at = list.iter().position(|i| i.matches(guid, r.hwnd, r.uid));
@@ -157,10 +165,7 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             removed(list.remove(i));
             true
         }),
-        SETVERSION => at.map(|i| {
-            list[i].version = r.version;
-            false
-        }),
+        SETVERSION => at.map(|i| std::mem::replace(&mut list[i].version, r.version) != r.version),
         ADD | MODIFY => {
             if r.what == MODIFY && at.is_none() {
                 return None;
@@ -192,7 +197,7 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             if r.flags & NIF_STATE.0 != 0 && r.mask & NIS_HIDDEN.0 != 0 {
                 o.hidden = r.state & NIS_HIDDEN.0 != 0;
             }
-            Some(before != list[i] || at.is_none())
+            Some(replaced || before != list[i] || at.is_none())
         }
         _ => Some(false),
     }
@@ -257,6 +262,7 @@ struct Host {
     icons: Vec<Icon>,
     post: Post<Event>,
     restart: Restart,
+    recovering: std::sync::Arc<AtomicIsize>,
 }
 thread_local!(static HOST: RefCell<Option<Host>> = const { RefCell::new(None) });
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -423,6 +429,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let mut events = vec![];
                 HOST.with_borrow_mut(|host| {
                     let Some(host) = host else { return };
+                    cancel_deleted(&host.recovering, &r);
                     match apply(&mut host.icons, &r, |i| image::from_hicon(HICON(i as _)), |i| host.restart.remember(&i, window_pid)) {
                         Some(changed) => {
                             ok = LRESULT(1);
@@ -481,6 +488,50 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     }
 }
 
+// Spotify Desktop 1.3.14 doesn't always repeat NIM_ADD on TaskbarCreated.
+// Its registration uses the main HWND, uid 0, callback 0xE000 and version 3.
+// Only mirror an icon that Explorer still recognizes. Never add one to Windows.
+fn existing_spotify(recovering: &AtomicIsize) -> Option<Icon> {
+    let (window, pid) = crate::wins::spotify_window("Spotify.exe")?;
+    recovering.store(window, Relaxed);
+    let image = crate::wins::icon(window).or_else(|| crate::apps::icon(&crate::util::process_path(pid)?, 32))?;
+    let identifier = NOTIFYICONIDENTIFIER { cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32, hWnd: hwnd(window), ..Default::default() };
+    unsafe { Shell_NotifyIconGetRect(&identifier) }.ok()?;
+    if window_pid(window) != pid {
+        return None;
+    }
+    Some(Icon { hwnd: window, pin_key: "app:spotify:0".into(), tip: "Spotify".into(), image: Some(image.into()), callback: 0xE000, version: 3, recovered_pid: Some(pid), ..Default::default() })
+}
+
+// A delete may reach the tray before the worker publishes its snapshot,
+// even when there is no entry in the list yet.
+fn cancel_deleted(recovering: &AtomicIsize, r: &Request) {
+    if r.what == DELETE && r.uid == 0 && r.hwnd != 0 {
+        let _ = recovering.compare_exchange(r.hwnd, 0, Relaxed, Relaxed);
+    }
+}
+
+fn merge_spotify(icons: &mut Vec<Icon>, icon: Icon, recovering: &AtomicIsize) -> bool {
+    if recovering.load(Relaxed) != icon.hwnd || icons.iter().any(|i| i.hwnd == icon.hwnd) {
+        return false;
+    }
+    icons.push(icon);
+    true
+}
+
+fn publish_spotify(icon: Icon) {
+    if icon.recovered_pid != Some(window_pid(icon.hwnd)) {
+        return;
+    }
+    let update = HOST.with_borrow_mut(|host| {
+        let host = host.as_mut()?;
+        merge_spotify(&mut host.icons, icon, &host.recovering).then(|| (host.post.clone(), host.icons.clone()))
+    });
+    if let Some((post, icons)) = update {
+        post(Event::Icons(icons));
+    }
+}
+
 /// Start collecting icons. Programs are asked to send theirs again.
 pub fn start(post: Post<Event>) {
     if WINDOW.load(Relaxed) != 0 {
@@ -490,7 +541,8 @@ pub fn start(post: Post<Event>) {
         let Ok(hi) = GetModuleHandleW(None) else { return };
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
         RegisterClassW(&wc);
-        HOST.set(Some(Host { icons: vec![], post, restart: Restart::default() }));
+        let recovering = std::sync::Arc::new(AtomicIsize::new(0));
+        HOST.set(Some(Host { icons: vec![], post, restart: Restart::default(), recovering: recovering.clone() }));
         let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
         // Programs look for the notification area inside.
         let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
@@ -506,8 +558,23 @@ pub fn start(post: Post<Event>) {
         WINDOW.store(id(h), Relaxed);
         SetTimer(Some(h), RAISE, 2000, None);
         let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
+        // Shell_NotifyIconGetRect can call back into this window. Keep its
+        // message loop responsive while the worker queries Explorer and Spotify.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = id(h);
+        crate::util::thread("spotify-tray", move || {
+            let Some(icon) = existing_spotify(&recovering) else { return };
+            if tx.send(icon).is_ok() {
+                let _ = PostMessageW(Some(hwnd(target)), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        });
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            if m.message == WM_NULL {
+                if let Ok(icon) = rx.try_recv() {
+                    publish_spotify(icon);
+                }
+            }
             DispatchMessageW(&m);
         }
         WINDOW.store(0, Relaxed);
@@ -547,6 +614,9 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32, place: RECT) {
         *CLICKED.lock().unwrap() = Some(Clicked { hwnd: i.hwnd, uid: i.uid, guid: i.guid, place });
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd(i.hwnd), Some(&mut pid));
+        if i.recovered_pid.is_some_and(|expected| expected != pid) {
+            return;
+        }
         let _ = AllowSetForegroundWindow(pid);
         let modern = i.version >= 4;
         let send = |msg: u32| {
@@ -607,6 +677,45 @@ mod tests {
         }
         b
     }
+    #[test]
+    fn spotify_recovery_preserves_live_registration_and_accepts_updates() {
+        let mut icons = vec![];
+        let fallback = Icon { hwnd: -256, callback: 0xE000, version: 3, recovered_pid: Some(42), ..Default::default() };
+        let recovering = AtomicIsize::new(-256);
+        cancel_deleted(&recovering, &parse(&wire(DELETE, 0, 0, "")).unwrap());
+        assert!(!merge_spotify(&mut icons, fallback.clone(), &recovering));
+        assert!(icons.is_empty());
+        recovering.store(-256, Relaxed);
+        cancel_deleted(&recovering, &parse(&wire(DELETE, 1, 0, "")).unwrap());
+        assert!(merge_spotify(&mut icons, fallback.clone(), &recovering));
+        let mut version = parse(&wire(SETVERSION, 0, 0, "")).unwrap();
+        version.version = 4;
+        assert_eq!(apply(&mut icons, &version, |_| None, drop), Some(true));
+        assert_eq!(icons[0].version, 4);
+        assert_eq!(apply(&mut icons, &version, |_| None, drop), Some(false));
+        let add = parse(&wire(ADD, 0, NIF_MESSAGE.0, "")).unwrap();
+        assert_eq!(apply(&mut icons, &add, |_| None, drop), Some(true));
+        assert!(!merge_spotify(&mut icons, fallback, &recovering));
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].callback, 1234);
+        assert_eq!(apply(&mut icons, &parse(&wire(DELETE, 0, 0, "")).unwrap(), |_| None, drop), Some(true));
+        assert!(icons.is_empty());
+    }
+
+    #[test]
+    fn client_registration_replaces_recovered_icon_even_with_a_new_id() {
+        for guid in [0, 42] {
+            let fallback = Icon { hwnd: -256, recovered_pid: Some(42), ..Default::default() };
+            let mut icons = vec![fallback.clone()];
+            let mut add = parse(&wire(ADD, 7, NIF_MESSAGE.0 | NIF_GUID.0, "")).unwrap();
+            add.guid = guid;
+            assert_eq!(apply(&mut icons, &add, |_| None, drop), Some(true));
+            assert!(!merge_spotify(&mut icons, fallback, &AtomicIsize::new(-256)));
+            assert_eq!(icons.len(), 1);
+            assert_eq!((icons[0].uid, icons[0].guid, icons[0].recovered_pid), (7, guid, None));
+        }
+    }
+
     #[test]
     fn life_of_an_icon() {
         let mut l = vec![];

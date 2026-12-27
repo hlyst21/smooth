@@ -3,21 +3,45 @@ use crate::app::{App, Tick};
 use crate::state::State;
 use smooth_core::tasks::media_owner;
 use smooth_platform::wins::Win;
-use smooth_platform::{keys, tabs, util, wins};
+use smooth_platform::{keys, tabs, tray, util, wins};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::RECT;
 
-pub struct Pending {
+pub enum Pending {
+    Browser(Browser),
+    Spotify(Restore),
+}
+
+pub struct Browser {
     revision: u64,
     foreground: isize,
     windows: Vec<(isize, u32)>,
     result: Receiver<tabs::Match>,
     deadline: Instant,
 }
-impl Pending {
+impl Browser {
     fn unchanged(&self, windows: &[&Win]) -> bool {
         windows.len() == self.windows.len() && windows.iter().all(|w| self.windows.contains(&(w.hwnd, w.pid)))
     }
+}
+
+pub struct Restore {
+    revision: u64,
+    window: isize,
+    pid: u32,
+    foreground: isize,
+    deadline: Instant,
+}
+
+impl Restore {
+    fn valid(&self, revision: Option<u64>, pid: u32, front: isize, now: Instant) -> bool {
+        revision == Some(self.revision) && pid == self.pid && now < self.deadline && (front == 0 || front == self.foreground || front == self.window)
+    }
+}
+
+fn tray_source(track: &smooth_platform::media::Track, revision: u64, choices: &[&Win]) -> bool {
+    track.revision == revision && track.browser_window.is_none() && choices.is_empty() && wins::spotify_session(&track.app)
 }
 
 fn target<'a>(choices: &[&'a Win], tab: Option<isize>) -> Option<&'a Win> {
@@ -56,16 +80,39 @@ fn spotify(w: &Win, app: &str) -> bool {
 
 impl App {
     pub fn open_source(&mut self, revision: u64) {
+        let foreground = wins::foreground();
         self.source = None;
         self.windows();
         let choices = current(&self.st, revision);
         let Some(track) = &self.st.track else { return };
+        if tray_source(track, revision, &choices) {
+            let Some((window, pid)) = wins::hidden_spotify(&track.app) else { return };
+            // Showing the HWND directly leaves Spotify's renderer suspended.
+            // Let the client restore itself through its own tray icon.
+            let mut icons = self.st.tray.iter().filter(|i| i.available() && i.hwnd == window && tray::owner_pid(i) == pid);
+            let Some(icon) = icons.next().cloned() else { return };
+            if icons.next().is_some() || wins::pid(util::hwnd(window)) != pid || wins::visible(window) {
+                return;
+            }
+            let (x, y) = util::cursor();
+            if foreground == 0 || wins::foreground() != foreground {
+                return;
+            }
+            self.close(false);
+            if wins::foreground() != foreground {
+                return;
+            }
+            tray::click(&icon, tray::Click::Double, x, y, RECT { left: x, top: y, right: x + 1, bottom: y + 1 });
+            self.source = Some(Pending::Spotify(Restore { revision, window, pid, foreground, deadline: Instant::now() + Duration::from_millis(800) }));
+            self.after(Tick::Source, 10);
+            return;
+        }
         let yandex = tabs::yandex(&track.app);
         if track.browser_window.is_none() && !choices.is_empty() && (yandex || choices.iter().all(|w| program(w, "chrome.exe"))) {
             let deadline = Instant::now() + Duration::from_millis(800);
             let handles = choices.iter().map(|w| w.hwnd).collect();
             let result = if yandex { tabs::find_yandex(handles, track.title.clone(), deadline) } else { tabs::find(handles, track.title.clone(), track.playing, deadline) };
-            self.source = Some(Pending { revision, foreground: wins::foreground(), windows: choices.iter().map(|w| (w.hwnd, w.pid)).collect(), result, deadline });
+            self.source = Some(Pending::Browser(Browser { revision, foreground: wins::foreground(), windows: choices.iter().map(|w| (w.hwnd, w.pid)).collect(), result, deadline }));
             self.after(Tick::Source, 10);
             return;
         }
@@ -73,14 +120,30 @@ impl App {
     }
 
     pub fn finish_source(&mut self) {
-        let Some(p) = self.source.take() else { return };
+        let p = match self.source.take() {
+            Some(Pending::Browser(p)) => p,
+            Some(Pending::Spotify(p)) => {
+                let front = wins::foreground();
+                if !p.valid(self.st.track.as_ref().map(|t| t.revision), wins::pid(util::hwnd(p.window)), front, Instant::now()) {
+                    return;
+                }
+                if front == p.window && wins::visible(p.window) {
+                    keys::spotify_position(p.window, p.pid);
+                } else {
+                    self.source = Some(Pending::Spotify(p));
+                    self.after(Tick::Source, 10);
+                }
+                return;
+            }
+            None => return,
+        };
         if wins::foreground() != p.foreground || !matches!(self.panel(), Some(crate::state::What::Home)) {
             return;
         }
         let tab = match p.result.try_recv() {
             Ok(tab) if Instant::now() < p.deadline => Some(tab),
             Err(TryRecvError::Empty) if Instant::now() < p.deadline => {
-                self.source = Some(p);
+                self.source = Some(Pending::Browser(p));
                 self.after(Tick::Source, 10);
                 return;
             }
@@ -119,6 +182,18 @@ impl App {
 mod tests {
     use super::*;
     use smooth_platform::util::SystemLook;
+
+    #[test]
+    fn spotify_restore_cancels_on_stale_target_or_focus_change() {
+        let now = Instant::now();
+        let p = Restore { revision: 2, window: 3, pid: 4, foreground: 5, deadline: now + Duration::from_millis(800) };
+        assert!(p.valid(Some(2), 4, 5, now));
+        assert!(p.valid(Some(2), 4, 3, now));
+        assert!(!p.valid(Some(1), 4, 3, now));
+        assert!(!p.valid(Some(2), 1, 3, now));
+        assert!(!p.valid(Some(2), 4, 6, now));
+        assert!(!p.valid(Some(2), 4, 3, p.deadline));
+    }
 
     #[test]
     fn one_group_is_not_necessarily_one_window() {
@@ -162,6 +237,15 @@ mod tests {
         st.wins[0].exe = r"C:\Apps\Spotify.exe".into();
         assert!(spotify(&st.wins[0], "Spotify.exe"));
         assert!(!spotify(&st.wins[0], "Chrome"));
+        let track = st.track.as_mut().unwrap();
+        assert!(!tray_source(track, 2, &[]));
+        track.app = "Spotify.exe".into();
+        assert!(tray_source(track, 2, &[]));
+        assert!(!tray_source(track, 1, &[]));
+        assert!(!tray_source(track, 2, &[&st.wins[0]]));
+        assert!(!tray_source(track, 2, &[&st.wins[0], &st.wins[1]]));
+        track.browser_window = Some(3);
+        assert!(!tray_source(track, 2, &[]));
         st.track = None;
         assert!(current(&st, 2).is_empty());
         st.wins.clear();

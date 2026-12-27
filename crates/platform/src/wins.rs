@@ -127,17 +127,66 @@ fn owner_of(h: HWND) -> Owner {
     }
 }
 
+fn top_windows() -> Vec<HWND> {
+    unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
+        unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
+        true.into()
+    }
+    let mut all: Vec<HWND> = Vec::with_capacity(256);
+    unsafe {
+        if EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize)).is_err() {
+            all.clear();
+        }
+    }
+    all
+}
+
+pub fn spotify_session(app: &str) -> bool {
+    app.eq_ignore_ascii_case("Spotify") || app.rsplit('\\').next().is_some_and(|s| s.eq_ignore_ascii_case("Spotify.exe")) || app.to_ascii_lowercase().starts_with("spotifyab.spotifymusic_")
+}
+
+fn spotify_main(class: &str, title: impl FnOnce() -> String) -> bool {
+    class == "Chrome_WidgetWin_1" && !title().trim().is_empty()
+}
+
+fn unique_spotify(app: &str, windows: impl Iterator<Item = (isize, Owner)>) -> Option<(isize, u32)> {
+    let mut matches = windows.filter(|(_, o)| {
+        o.pid != 0
+            && o.exe.rsplit('\\').next().is_some_and(|s| s.eq_ignore_ascii_case("Spotify.exe"))
+            && (app.eq_ignore_ascii_case("Spotify") || app.eq_ignore_ascii_case("Spotify.exe") || app.eq_ignore_ascii_case(&o.exe) || app.eq_ignore_ascii_case(&o.aumid))
+    });
+    let (h, owner) = matches.next()?;
+    matches.next().is_none().then_some((h, owner.pid))
+}
+
+/// Keep hidden windows out of the taskbar list.
+pub fn hidden_spotify(app: &str) -> Option<(isize, u32)> {
+    // Resolve ambiguity before filtering by visibility. The taskbar may have
+    // failed to choose between two different owners of the same media ID.
+    let (window, pid) = spotify_window(app)?;
+    (!visible(window) && !cloaked(hwnd(window))).then_some((window, pid))
+}
+
+pub(crate) fn spotify_window(app: &str) -> Option<(isize, u32)> {
+    unique_spotify(
+        app,
+        top_windows().into_iter().filter_map(|h| unsafe {
+            if GetWindow(h, GW_OWNER).is_ok() || !spotify_main(&class(h), || title(id(h))) {
+                return None;
+            }
+            let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
+            if ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE) {
+                return None;
+            }
+            Some((id(h), owner_of(h)))
+        }),
+    )
+}
+
 impl Lister {
     /// Front to back.
     pub fn list(&self) -> Vec<Win> {
-        unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
-            unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
-            true.into()
-        }
-        let mut all: Vec<HWND> = Vec::with_capacity(256);
-        unsafe {
-            let _ = EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize));
-        }
+        let all = top_windows();
         let mut owners = self.owners.borrow_mut();
         let out: Vec<Win> = all
             .into_iter()
@@ -212,6 +261,10 @@ pub fn activate(h: isize) {
         }
     }
     front(h);
+}
+
+pub fn visible(h: isize) -> bool {
+    unsafe { IsWindowVisible(hwnd(h)).as_bool() }
 }
 /// Give it the keyboard, whatever state it is in.
 pub fn front(h: isize) {
@@ -658,6 +711,18 @@ pub fn describe(exe: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hidden_spotify_requires_one_main_window() {
+        assert!(spotify_main("Chrome_WidgetWin_1", || "Song".into()));
+        assert!(!spotify_main("Chrome_WidgetWin_0", || "Song".into()));
+        assert!(!spotify_main("Chrome_WidgetWin_1", String::new));
+        let player = Owner { pid: 10, exe: r"C:\Apps\Spotify.exe".into(), aumid: "SpotifyAB.SpotifyMusic_test!App".into() };
+        let browser = Owner { exe: "chrome.exe".into(), ..player.clone() };
+        assert_eq!(unique_spotify("Spotify.exe", [(1, browser.clone())].into_iter()), None);
+        assert_eq!(unique_spotify("Spotify.exe", [(1, browser), (2, player.clone())].into_iter()), Some((2, 10)));
+        assert_eq!(unique_spotify("SpotifyAB.SpotifyMusic_other!App", [(2, player.clone())].into_iter()), None);
+        assert_eq!(unique_spotify("Spotify", [(2, player.clone()), (3, player)].into_iter()), None);
+    }
 
     #[test]
     fn a_window_shows_the_icon_it_was_given() {
