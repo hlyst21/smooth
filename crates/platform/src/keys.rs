@@ -355,6 +355,12 @@ pub fn busy() -> bool {
     [VK_LWIN, VK_RWIN, VK_SHIFT, VK_CONTROL, VK_MENU, VK_RETURN, VK_V].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
 }
 
+// Only probe games that may reject SendInput. On the desktop the extra key can
+// cost Telegram the first character typed after switching layouts with Win+Space.
+fn win_probe_failed(win_only: bool, down: bool, key: VIRTUAL_KEY, probe: impl FnOnce() -> bool) -> bool {
+    win_only && down && matches!(key, VK_LWIN | VK_RWIN) && !probe()
+}
+
 unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 {
@@ -362,16 +368,16 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             if k.dwExtraInfo != OURS {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let injected = k.flags.contains(LLKHF_INJECTED);
+                let win_only = WIN_ONLY.load(Relaxed);
                 let on = On {
-                    win_only: WIN_ONLY.load(Relaxed),
+                    win_only,
                     win: WIN.load(Relaxed),
                     alt_tab: ALT_TAB.load(Relaxed),
                     volume: VOLUME.load(Relaxed),
                     clips: CLIPS.load(Relaxed),
                     notes: NOTES.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
-                    // Tried out before it matters: once Windows has seen Win it is too late.
-                    deaf: down && matches!(VIRTUAL_KEY(k.vkCode as u16), VK_LWIN | VK_RWIN) && !mask_key(),
+                    deaf: win_probe_failed(win_only, down, VIRTUAL_KEY(k.vkCode as u16), mask_key),
                 };
                 let v = STATE.with_borrow_mut(|(m, post)| {
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
@@ -481,6 +487,20 @@ mod tests {
         // Win+E, Win+Shift+S
         for keys in [&[(LWIN, true), (0x45, true), (0x45, false), (LWIN, false)][..], &[(LWIN, true), (VK_LSHIFT.0, true), (0x53, true), (0x53, false), (VK_LSHIFT.0, false), (LWIN, false)]] {
             assert!(run(&mut Machine::default(), &ALL, keys).iter().all(|v| *v == Verdict::default()));
+        }
+    }
+    #[test]
+    fn win_space_and_next_letter_pass_without_a_desktop_probe() {
+        for win in [VK_LWIN, VK_RWIN] {
+            let mut m = Machine::default();
+            for (key, down) in [(win, true), (VK_SPACE, true), (VK_SPACE, false), (win, false), (VK_A, true), (VK_A, false)] {
+                let deaf = win_probe_failed(false, down, key, || panic!("unexpected desktop probe"));
+                assert_eq!(m.step(key.0, down, &On { deaf, ..ALL }, 0, false), Verdict::default());
+            }
+            assert!(win_probe_failed(true, true, win, || false));
+            assert!(!win_probe_failed(true, true, win, || true));
+            assert!(!win_probe_failed(true, false, win, || panic!("probed Win release")));
+            assert!(!win_probe_failed(true, true, VK_SPACE, || panic!("probed Space")));
         }
     }
     #[test]
