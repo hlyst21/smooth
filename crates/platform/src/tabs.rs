@@ -73,6 +73,7 @@ fn allow_card<'a>(windows: &[isize], mut names: impl ExactSizeIterator<Item = &'
     windows.len() == 1 && !key.is_empty() && names.len() > 0 && !names.any(|name| matches_title(name, key))
 }
 
+#[derive(Clone)]
 struct Tab {
     window: isize,
     element: IUIAutomationElement,
@@ -271,8 +272,12 @@ fn video_title(name: &str) -> &str {
     name.strip_suffix(" - YouTube").map(without_counter).unwrap_or(name).trim()
 }
 
+mod chrome;
 mod playback;
 mod thumbnail;
+#[cfg(test)]
+pub(crate) use chrome::fixture;
+pub(crate) use chrome::Chrome;
 pub(crate) use playback::watch_browser;
 
 pub fn find_yandex(windows: Vec<isize>, title: String, deadline: Instant) -> Receiver<Match> {

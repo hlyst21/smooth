@@ -72,6 +72,7 @@ pub enum Cmd {
     /// Sessions came or went; look again.
     Sessions,
     Current,
+    Chrome,
     Browser,
     BrowserSelect {
         revision: u64,
@@ -121,6 +122,8 @@ pub struct Player {
 
 struct Transport {
     key: u64,
+    // Preview keys are disposable. Chrome observations belong to a session.
+    session_key: u64,
     app: String,
     session: Session,
     token: i64,
@@ -133,13 +136,13 @@ impl Transport {
             let _ = tx.send(Cmd::Players);
             Ok(())
         }))?;
-        Ok(Self { key, app, session, token })
+        Ok(Self { key, session_key: key, app, session, token })
     }
 
-    fn state(&self) -> Result<Player> {
+    fn state(&self, confirmed: Option<bool>) -> Result<Player> {
         let info = self.session.GetPlaybackInfo()?;
         let c = info.Controls()?;
-        let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        let playing = confirmed.unwrap_or(info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
         Ok(Player {
             key: self.key,
             app: self.app.clone(),
@@ -150,11 +153,11 @@ impl Transport {
         })
     }
 
-    fn press(&self, button: Button) -> Result<()> {
+    fn press(&self, button: Button, confirmed: Option<bool>) -> Result<()> {
         let s = &self.session;
         let info = s.GetPlaybackInfo()?;
         let c = info.Controls()?;
-        let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        let playing = confirmed.unwrap_or(info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
         match button {
             Button::Previous if c.IsPreviousEnabled()? => {
                 s.TrySkipPreviousAsync()?;
@@ -256,6 +259,29 @@ fn read(s: &Session, revision: u64, song: &(String, String, Option<Arc<Pixels>>)
     })
 }
 
+// GetCurrentSession can return a different WinRT wrapper from GetSessions.
+// Always watch the enumerated instance when the correspondence is unique.
+fn listed_session(s: &Session, all: &[Session]) -> Option<Session> {
+    if all.contains(s) {
+        return Some(s.clone());
+    }
+    let app = s.SourceAppUserModelId().ok()?;
+    let candidates = all.iter().filter(|other| other.SourceAppUserModelId().is_ok_and(|id| id == app));
+    let mut matches = candidates.clone();
+    let first = matches.next()?;
+    if matches.next().is_none() {
+        return Some(first.clone());
+    }
+    let stamp = |s: &Session| {
+        let t = s.GetTimelineProperties().ok()?;
+        Some((t.EndTime().ok()?.Duration, t.Position().ok()?.Duration, t.LastUpdatedTime().ok()?.UniversalTime))
+    };
+    let expected = stamp(s)?;
+    let mut exact = candidates.filter(|other| stamp(other) == Some(expected));
+    let found = exact.next()?;
+    exact.next().is_none().then(|| found.clone())
+}
+
 fn next_session<'a, T: PartialEq>(sessions: &'a [T], selected: Option<&T>) -> Option<&'a T> {
     let index = selected.and_then(|s| sessions.iter().position(|item| item == s)).map_or(0, |i| (i + 1) % sessions.len());
     sessions.get(index)
@@ -270,23 +296,66 @@ pub(crate) fn browser_command(t: &Track, cmd: Cmd) -> bool {
         }
 }
 
+fn seek_target(cmd: Cmd, revision: u64, can_seek: bool) -> Option<f64> {
+    match cmd {
+        Cmd::Seek { revision: id, position } if id == revision && can_seek => Some(position),
+        _ => None,
+    }
+}
+
+// Ignore only starts that preceded the user's choice. A duplicate Windows
+// notification must not release them, but a pause followed by play must.
+fn remember_playing<T: PartialEq + Clone>(before_choice: &mut Vec<T>, manual: bool, sessions: &[T], playing: impl Fn(&T) -> bool) {
+    if manual {
+        *before_choice = sessions.iter().filter(|s| playing(s)).cloned().collect();
+    } else {
+        before_choice.retain(|s| sessions.contains(s) && playing(s));
+    }
+}
+
+struct Running<T> {
+    active: Vec<T>,
+    recent: Option<T>,
+}
+
+impl<T> Default for Running<T> {
+    fn default() -> Self {
+        Self { active: vec![], recent: None }
+    }
+}
+
+fn update_running<T: PartialEq + Clone>(active: Vec<T>, running: &mut Running<T>, current: Option<&T>, before_choice: &[T], waiting: bool) -> Option<T> {
+    let mut started = active.iter().filter(|s| !running.active.contains(s) && !before_choice.contains(s));
+    let chosen = started.next().map(|first| {
+        // A newly confirmed Chrome start may be older than a player that
+        // started while we waited. Let Windows break that tie only once.
+        let recent = running.recent.as_ref().filter(|s| !waiting && Some(*s) == current && active.contains(s) && !before_choice.contains(s));
+        recent.or_else(|| started.find(|s| Some(*s) == current)).unwrap_or(first).clone()
+    });
+    running.recent = if waiting { chosen.clone().or_else(|| running.recent.take().filter(|s| active.contains(s))) } else { None };
+    running.active = active;
+    chosen
+}
+
 /// Pause is a state change within the selected source, never a new selection.
 #[derive(Default)]
 struct Selection {
     browser: bool,
-    system_playing: Option<u64>,
+    system_playing: Option<(u64, bool)>,
     browser_playing: Option<u64>,
 }
 
 impl Selection {
     fn displayed(&mut self, system: Option<Track>, browser: &Option<Track>, manual: bool) -> Option<Track> {
-        let native = system.as_ref().filter(|t| t.playing).map(|t| t.revision);
+        // Attaching or losing a tab invalidates commands but does not restart playback.
+        let native = system.as_ref().filter(|t| t.playing).map(|t| (t.revision, t.browser_window.is_some()));
+        let started = native.is_some_and(|(revision, bound)| self.system_playing.is_none_or(|(prev, was_bound)| bound == was_bound && revision != prev));
         let tab = browser.as_ref().filter(|t| t.playing).map(|t| t.revision);
         if manual || browser.is_none() {
             self.browser = false;
         } else if tab.is_some() && tab != self.browser_playing {
             self.browser = true;
-        } else if native.is_some() && native != self.system_playing {
+        } else if started {
             self.browser = false;
         } else if system.is_none() {
             self.browser = true;
@@ -320,6 +389,11 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             Ok(())
         }));
         let (browser_events, browser_commands) = crate::tabs::watch_browser(own.clone());
+        let mut chrome = crate::tabs::Chrome::new(own.clone());
+        let mut bound = None;
+        let mut pending_seek = None;
+        let mut before_choice = Vec::new();
+        let mut displayed_song = None;
         let mut browser = None;
         let mut selection = Selection::default();
         let mut watch: Option<Watch> = None;
@@ -331,11 +405,16 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         let mut cmd = Cmd::Sessions;
         let mut transports = Vec::new();
         let mut players = Vec::new();
-        let mut running: Vec<Session> = Vec::new();
+        let mut running = Running::default();
         let mut sequence = 0;
         let mut all: Vec<Session> = vec![];
         loop {
             let manual = cmd == Cmd::Other;
+            if let Cmd::BrowserSelect { revision: id, window, deadline } = cmd {
+                if let Some(token) = bound.filter(|_| id == revision && last.as_ref().is_some_and(|t| t.revision == id && t.browser_window == Some(window))) {
+                    chrome.select(token, window, deadline);
+                }
+            }
             if cmd == Cmd::Browser {
                 if let Ok(change) = browser_events.try_recv() {
                     browser = change;
@@ -348,7 +427,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             }
             // A manual choice lasts only until Windows hands playback to a new session.
             if cmd == Cmd::Current {
-                cmd = Cmd::Sessions;
+                cmd = Cmd::Players;
             }
             if cmd == Cmd::Sessions {
                 all = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
@@ -357,25 +436,65 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     .iter()
                     .filter_map(|s| {
                         sequence += 1;
-                        Transport::new(sequence, s.clone(), &own).ok()
+                        let mut transport = Transport::new(sequence, s.clone(), &own).ok()?;
+                        if let Some(previous) = transports.iter().find(|p: &&Transport| p.session == *s) {
+                            transport.session_key = previous.session_key;
+                        }
+                        Some(transport)
                     })
                     .collect();
             }
             if let Cmd::Preview(key, button) = cmd {
                 if let Some(p) = transports.iter().find(|p| p.key == key) {
-                    let _ = p.press(button);
+                    let _ = p.press(button, chrome.get(p.session_key).map(|b| b.playing()));
                 }
             }
-            if matches!(cmd, Cmd::Sessions | Cmd::Players) {
-                let next: Vec<_> = transports.iter().filter_map(|p| p.state().ok()).collect();
+            let verify_seek = bound.is_some() && matches!(cmd, Cmd::Seek { .. });
+            if verify_seek {
+                pending_seek = Some(cmd);
+            }
+            if verify_seek
+                || matches!(cmd, Cmd::Sessions | Cmd::Players | Cmd::Song | Cmd::Other)
+                || (cmd == Cmd::Refresh && !chrome.waiting())
+                || (cmd == Cmd::Chrome && !chrome.waiting() && chrome.deadline().is_some_and(|t| t <= Instant::now()))
+            {
+                let sources = transports
+                    .iter()
+                    .filter(|p| p.app.eq_ignore_ascii_case("Chrome"))
+                    .filter_map(|p| {
+                        let mut track = read(&p.session, 0, &Default::default(), all.len()).ok()?;
+                        if watch.as_ref().is_some_and(|w| w.session == p.session) {
+                            track.title.clone_from(&song.0);
+                        }
+                        Some((p.session_key, track))
+                    })
+                    .collect();
+                chrome.request(sources);
+                if matches!(cmd, Cmd::Other | Cmd::Players | Cmd::Sessions) && chrome.waiting() {
+                    remember_playing(&mut before_choice, manual, &all, |s| {
+                        s.GetPlaybackInfo().and_then(|info| info.PlaybackStatus()).is_ok_and(|status| status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                    });
+                }
+            }
+            let confirmed = cmd == Cmd::Chrome && chrome.receive();
+            if matches!(cmd, Cmd::Sessions | Cmd::Players | Cmd::Chrome) {
+                let next: Vec<_> = transports
+                    .iter()
+                    .filter_map(|p| {
+                        let playing =
+                            chrome.get(p.session_key).map(|b| b.playing()).or_else(|| (chrome.waiting() && p.app.eq_ignore_ascii_case("Chrome")).then(|| running.active.contains(&p.session)));
+                        p.state(playing).ok()
+                    })
+                    .collect();
                 // Transport keys change on every Windows refresh. Compare sessions, not keys.
                 let active: Vec<_> = transports.iter().filter(|t| next.iter().any(|p| p.key == t.key && p.playing)).map(|t| t.session.clone()).collect();
-                let mut started = active.iter().filter(|s| !running.contains(s));
-                if let Some(first) = started.next() {
-                    let current = m.GetCurrentSession().ok();
-                    picked = Some(started.find(|s| Some(*s) == current.as_ref()).unwrap_or(first).clone());
+                let current = if active.len() > 1 && active.iter().any(|s| !running.active.contains(s)) { m.GetCurrentSession().ok().and_then(|c| listed_session(&c, &all)) } else { None };
+                if let Some(started) = update_running(active, &mut running, current.as_ref(), &before_choice, chrome.waiting()) {
+                    picked = Some(started);
                 }
-                running = active;
+                if !chrome.waiting() {
+                    before_choice.clear();
+                }
                 if players != next {
                     players = next;
                     post_players(players.clone());
@@ -384,37 +503,62 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             if cmd == Cmd::Other && all.len() > 1 {
                 picked = next_session(&all, watch.as_ref().map(|w| &w.session)).cloned();
             }
-            if matches!(cmd, Cmd::Sessions | Cmd::Other | Cmd::Players) || watch.is_none() {
+            if matches!(cmd, Cmd::Sessions | Cmd::Other | Cmd::Players | Cmd::Chrome) || watch.is_none() {
                 if picked.as_ref().is_some_and(|p| !all.contains(p)) {
                     picked = None;
                 }
                 // A change of CurrentSession alone must not undo a pause.
-                let chosen = picked.clone().or_else(|| watch.as_ref().filter(|w| all.contains(&w.session)).map(|w| w.session.clone())).or_else(|| m.GetCurrentSession().ok());
+                let chosen = picked
+                    .clone()
+                    .or_else(|| watch.as_ref().filter(|w| all.contains(&w.session)).map(|w| w.session.clone()))
+                    .or_else(|| m.GetCurrentSession().ok().map(|s| listed_session(&s, &all).unwrap_or(s)));
                 let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
                 if !same {
+                    selection.system_playing = None;
+                    bound = None;
+                    pending_seek = None;
+                    displayed_song = None;
                     revision += 1;
                     song = Default::default();
                     watch = chosen.and_then(|c| Watch::new(c, &own).ok());
                     cmd = Cmd::Song;
                 }
             }
+            let transport = watch.as_ref().and_then(|w| transports.iter().find(|p| p.session == w.session));
+            let binding = transport.and_then(|p| chrome.get(p.session_key));
+            let checking = chrome.waiting() && transport.is_some_and(|p| p.app.eq_ignore_ascii_case("Chrome"));
+            if bound != binding.map(|b| b.token) {
+                revision += 1;
+                pending_seek = None;
+                bound = binding.map(|b| b.token);
+            }
+            let reconcile_seek = cmd == Cmd::Chrome && !checking && pending_seek.is_some();
+            let action = if verify_seek {
+                Cmd::Changed
+            } else if reconcile_seek {
+                pending_seek.take().filter(|_| confirmed).unwrap_or(cmd)
+            } else {
+                cmd
+            };
             if let Some(w) = &watch {
                 let s = &w.session;
                 if matches!(cmd, Cmd::Song | Cmd::Players) {
                     // The thumbnail can arrive just after the metadata notification.
                     refresh = Some(Instant::now() + Duration::from_millis(400));
                 }
-                let _ = match cmd {
+                let _ = match action {
                     Cmd::Toggle => s.TryTogglePlayPauseAsync().map(|_| ()),
                     Cmd::Next => s.TrySkipNextAsync().map(|_| ()),
                     Cmd::Prev => s.TrySkipPreviousAsync().map(|_| ()),
-                    Cmd::Seek { revision: id, position } if id == revision => {
-                        let moved = s.TryChangePlaybackPositionAsync((position * TICKS) as i64).and_then(|a| a.join()).unwrap_or(false);
-                        // Reconcile the optimistic slider even if the player rejected the request.
-                        if !moved {
-                            last = None;
+                    Cmd::Seek { .. } => {
+                        if let Some(position) = seek_target(action, revision, binding.is_none_or(|b| b.can_seek())) {
+                            let moved = s.TryChangePlaybackPositionAsync((position * TICKS) as i64).and_then(|a| a.join()).unwrap_or(false);
+                            // Reconcile the optimistic slider even if the player rejected the request.
+                            if !moved {
+                                last = None;
+                            }
+                            refresh = Some(Instant::now() + Duration::from_millis(300));
                         }
-                        refresh = Some(Instant::now() + Duration::from_millis(300));
                         Ok(())
                     }
                     _ => Ok(()),
@@ -427,9 +571,6 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                         // Keep the same picture object when nothing changed, so nothing is redrawn.
                         let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
                         if !keep {
-                            if title != song.0 || artist != song.1 {
-                                revision += 1;
-                            }
                             song = (title, artist, new.map(Arc::new));
                         }
                     }
@@ -437,17 +578,33 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             } else {
                 song = Default::default();
             }
-            let now = watch.as_ref().and_then(|w| read(&w.session, revision, &song, all.len()).ok()).filter(|t| !t.title.is_empty());
+            let mut now = watch.as_ref().and_then(|w| read(&w.session, revision, &song, all.len()).ok());
+            if let (Some(t), Some(video)) = (&mut now, binding) {
+                video.apply(t);
+                if let Some(old) = last.as_ref().filter(|old| old.revision == revision && old.cover.is_some()) {
+                    t.cover.clone_from(&old.cover);
+                }
+            } else if checking {
+                now = None;
+            } else if let Some(t) = &mut now {
+                if displayed_song.as_ref().is_none_or(|(title, artist)| title != &t.title || artist != &t.artist) {
+                    revision += 1;
+                    t.revision = revision;
+                    displayed_song = Some((t.title.clone(), t.artist.clone()));
+                }
+            }
+            let now = now.filter(|t| !t.title.is_empty());
             // Keep a paused system card through a temporary metadata failure.
             let now = now.or_else(|| last.as_ref().filter(|t| t.sources != 0 && t.revision == revision && watch.is_some()).cloned());
             let now = selection.displayed(now, &browser, manual);
-            if now != last || cmd == Cmd::Refresh || (cmd == Cmd::Browser && now.as_ref().is_some_and(|t| t.sources == 0)) {
+            if now != last || (reconcile_seek && !confirmed) || cmd == Cmd::Refresh || (cmd == Cmd::Browser && now.as_ref().is_some_and(|t| t.sources == 0)) {
                 last = now.clone();
                 post(now);
             }
-            cmd = if let Some(deadline) = refresh {
+            cmd = if let Some(deadline) = refresh.into_iter().chain(chrome.deadline()).min() {
                 match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(c) => c,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if chrome.deadline() == Some(deadline) => Cmd::Chrome,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         refresh = None;
                         Cmd::Refresh
@@ -472,7 +629,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -496,7 +653,7 @@ mod tests {
         assert!(!browser_command(&paused_track(), request(tab.revision, 42, until)));
     }
 
-    fn paused_track() -> Track {
+    pub(crate) fn paused_track() -> Track {
         Track {
             revision: 2,
             app: "Chrome".into(),
@@ -517,6 +674,79 @@ mod tests {
     }
 
     #[test]
+    fn late_playing_snapshot_cannot_undo_a_manual_choice() {
+        let mut running = Running::default();
+        assert_eq!(update_running(vec![1], &mut running, Some(&1), &[], true), Some(1));
+        assert_eq!(update_running(vec![], &mut running, None, &[], true), None);
+        assert_eq!(update_running(vec![1], &mut running, Some(&1), &[], true), Some(1));
+        assert_eq!(update_running(vec![1, 2], &mut running, Some(&1), &[], false), Some(1));
+        assert_eq!(update_running(vec![1], &mut running, None, &[], false), None);
+        let mut pending = vec![];
+        remember_playing(&mut pending, true, &[1, 2], |_| true);
+        remember_playing(&mut pending, false, &[1, 2], |_| true);
+        assert_eq!(update_running(vec![1], &mut running, None, &pending, true), None);
+        assert_eq!(update_running(vec![1, 2], &mut running, Some(&2), &pending, false), None);
+        assert_eq!(update_running(vec![1, 2], &mut running, None, &[], false), None);
+        assert_eq!(update_running(vec![1], &mut running, None, &[], false), None);
+        assert_eq!(update_running(vec![1, 2], &mut running, None, &[], false), Some(2));
+    }
+
+    #[test]
+    fn a_pause_during_a_scan_does_not_replay_an_earlier_start() {
+        let mut running = Running::default();
+        assert_eq!(update_running(vec![1], &mut running, None, &[], true), Some(1));
+        assert_eq!(update_running(vec![1, 2], &mut running, Some(&2), &[], true), Some(2));
+        assert_eq!(update_running(vec![1], &mut running, None, &[], false), None);
+    }
+
+    #[test]
+    fn a_real_start_after_manual_selection_wins_even_during_a_scan() {
+        let mut pending = vec![];
+        remember_playing(&mut pending, true, &[1, 2], |s| *s == 1);
+        remember_playing(&mut pending, false, &[1, 2], |_| true);
+        assert_eq!(update_running(vec![1, 2], &mut Running::default(), Some(&1), &pending, true), Some(2));
+        remember_playing(&mut pending, false, &[1, 2], |_| false);
+        remember_playing(&mut pending, false, &[1, 2], |_| true);
+        assert_eq!(update_running(vec![1], &mut Running::default(), None, &pending, false), Some(1));
+    }
+
+    #[test]
+    fn preview_does_not_count_as_resume_or_invalidate_a_seek() {
+        let mut selection = Selection::default();
+        let mut main = paused_track();
+        let tab = Track { playing: true, sources: 0, revision: 99, ..main.clone() };
+        let shown = Some(tab.clone());
+        assert_eq!(selection.displayed(Some(main.clone()), &shown, false), shown);
+        main.playing = true;
+        assert_eq!(selection.displayed(Some(main.clone()), &shown, false), Some(main.clone()));
+        let next_tab = Some(Track { revision: 100, ..tab });
+        assert_eq!(selection.displayed(Some(main.clone()), &next_tab, false), next_tab);
+        assert_eq!(selection.displayed(Some(main.clone()), &next_tab, false), next_tab);
+        let seek = Cmd::Seek { revision: main.revision, position: 42. };
+        assert_eq!(seek_target(seek, main.revision, true), Some(42.));
+        assert_eq!(seek_target(seek, main.revision + 1, true), None);
+        assert_eq!(seek_target(seek, main.revision, false), None);
+    }
+
+    #[test]
+    fn recommendation_never_starts_or_replaces_the_main_video() {
+        let main = paused_track();
+        let other = Track { revision: 99, sources: 0, playing: true, ..main.clone() };
+        for selected in [None, Some(other.clone())] {
+            let mut selection = Selection::default();
+            let binding = crate::tabs::fixture(&main);
+            let expected = selected.clone().unwrap_or_else(|| Track { browser_window: Some(123), ..main.clone() });
+            for (title, playing) in [("video", false), ("preview", true), ("preview", false)] {
+                let mut track = Track { title: title.into(), playing, ..main.clone() };
+                binding.apply(&mut track);
+                let published = selection.displayed(Some(track), &selected, false).unwrap();
+                assert_eq!(published, expected);
+                assert_eq!(published.position, expected.position);
+            }
+        }
+    }
+
+    #[test]
     fn last_started_source_survives_pauses_in_both_directions() {
         let mut selected = Selection::default();
         let chrome = paused_track();
@@ -533,6 +763,24 @@ mod tests {
         assert!(!browser_command(&yandex, Cmd::Seek { revision: yandex.revision, position: 20. }));
         assert!(!browser_command(&yandex, Cmd::Seek { revision: 2, position: 20. }));
         assert!(!browser_command(&chrome, Cmd::Seek { revision: 2, position: 20. }));
+    }
+
+    #[test]
+    fn discovering_a_playing_tab_does_not_restart_its_session() {
+        let mut selection = Selection::default();
+        let mut chrome = Track { playing: true, ..paused_track() };
+        let tab = Some(Track { revision: u64::MAX, sources: 0, app: "browser.exe".into(), ..chrome.clone() });
+        selection.displayed(Some(chrome.clone()), &None, false);
+        assert_eq!(selection.displayed(Some(chrome.clone()), &tab, false), tab);
+        for window in [Some(123), None] {
+            chrome.revision += 1;
+            chrome.browser_window = window;
+            assert_eq!(selection.displayed(Some(chrome.clone()), &tab, false), tab);
+        }
+        chrome.playing = false;
+        assert_eq!(selection.displayed(Some(chrome.clone()), &tab, false), tab);
+        chrome.playing = true;
+        assert_eq!(selection.displayed(Some(chrome.clone()), &tab, false), Some(chrome));
     }
 
     #[test]

@@ -45,7 +45,7 @@ fn invoke_pattern(button: &IUIAutomationElement) -> Option<IUIAutomationInvokePa
     }
 }
 
-fn selected(tab: &Tab) -> Result<bool> {
+pub(super) fn selected(tab: &Tab) -> Result<bool> {
     unsafe { Ok(tab.element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)?.CurrentIsSelected()?.as_bool()) }
 }
 
@@ -53,12 +53,29 @@ fn youtube_url(url: &str) -> bool {
     ["https://www.youtube.com/watch?", "https://youtube.com/watch?"].iter().any(|prefix| url.starts_with(prefix))
 }
 
-fn video_id(url: &str) -> Option<&str> {
+pub(super) fn video_id(url: &str) -> Option<&str> {
     if !youtube_url(url) {
         return None;
     }
     let id = url.split('#').next()?.split_once('?')?.1.split('&').find_map(|pair| pair.strip_prefix("v="))?;
     (id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then_some(id)
+}
+
+fn playing_mode(class: &str) -> Option<bool> {
+    let has = |token| class.split_ascii_whitespace().any(|s| s == token);
+    (has("html5-video-player") && !has("ad-showing") && !has("ended-mode") && has("playing-mode") != has("paused-mode")).then(|| has("playing-mode"))
+}
+
+pub(super) fn youtube_state(ui: &IUIAutomation, bar: &IUIAutomationElement) -> Result<Option<(IUIAutomationElement, bool)>> {
+    unsafe {
+        let group = ui.ControlViewWalker()?.GetParentElement(bar)?;
+        let class = group.CurrentClassName()?.to_string();
+        Ok(playing_mode(&class).map(|playing| (group, playing)))
+    }
+}
+
+pub(super) fn youtube_artist(ui: &IUIAutomation, document: &IUIAutomationElement) -> Result<IUIAutomationElement> {
+    by_class(ui, document, "yt-simple-endpoint style-scope ytd-video-owner-renderer")
 }
 
 fn youtube(ui: &IUIAutomation, tab: &Tab) -> Result<Option<Player>> {
@@ -71,16 +88,11 @@ fn youtube(ui: &IUIAutomation, tab: &Tab) -> Result<Option<Player>> {
             return Ok(None);
         }
         let bar = by_class(ui, &document, "ytp-progress-bar")?;
-        let group = ui.ControlViewWalker()?.GetParentElement(&bar)?;
-        let class = group.CurrentClassName()?.to_string();
-        let has = |token| class.split_ascii_whitespace().any(|s| s == token);
-        if !has("html5-video-player") || has("ad-showing") || has("ended-mode") || has("playing-mode") == has("paused-mode") {
-            return Ok(None);
-        }
-        let artist = by_class(ui, &document, "yt-simple-endpoint style-scope ytd-video-owner-renderer").and_then(|e| e.CurrentName()).ok().map(|s| s.to_string()).filter(|s| !s.is_empty());
+        let Some((group, playing)) = youtube_state(ui, &bar)? else { return Ok(None) };
+        let artist = youtube_artist(ui, &document).and_then(|e| e.CurrentName()).ok().map(|s| s.to_string()).filter(|s| !s.is_empty());
         let background = by_class(ui, &group, "ytp-play-button ytp-button").ok().map(|button| Background { document, button });
         let toggle = background.as_ref().and_then(|b| invoke_pattern(&b.button));
-        Ok(Some(Player { playing: has("playing-mode"), artist, toggle, id: video_id(&url).map(str::to_owned), background }))
+        Ok(Some(Player { playing, artist, toggle, id: video_id(&url).map(str::to_owned), background }))
     }
 }
 
@@ -317,6 +329,14 @@ pub(crate) fn watch_browser(wake: Sender<Cmd>) -> (Receiver<Option<Track>>, Send
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ignore_ads_and_transition_states() {
+        assert_eq!(playing_mode("html5-video-player ad-showing playing-mode"), None);
+        assert_eq!(playing_mode("html5-video-player paused-mode playing-mode"), None);
+        assert_eq!(playing_mode("html5-video-player paused-mode"), Some(false));
+        assert_eq!(playing_mode("html5-video-player playing-mode"), Some(true));
+    }
+
     #[test]
     fn playback_does_not_request_keyboard_focus() {
         unsafe {

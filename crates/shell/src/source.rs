@@ -70,7 +70,13 @@ fn candidates<'a>(st: &'a State, app: &str) -> Vec<&'a Win> {
 }
 
 fn current(st: &State, revision: u64) -> Vec<&Win> {
-    st.track.as_ref().filter(|t| t.revision == revision).map(|t| candidates(st, &t.app)).unwrap_or_default()
+    let Some(t) = st.track.as_ref().filter(|t| t.revision == revision) else { return vec![] };
+    if let Some(window) = t.browser_window.filter(|_| t.app.eq_ignore_ascii_case("Chrome")) {
+        // A confirmed tab already identifies its profile window, even if several
+        // Chrome profiles publish the same generic system media ID.
+        return st.wins.iter().filter(|w| w.hwnd == window && program(w, "chrome.exe")).collect();
+    }
+    candidates(st, &t.app)
 }
 
 fn spotify(w: &Win, app: &str) -> bool {
@@ -229,6 +235,13 @@ mod tests {
             browser_window: None,
         });
         assert!(current(&st, 1).is_empty());
+        let original = st.track.clone().unwrap();
+        st.track = Some(smooth_platform::media::Track { app: "Chrome".into(), browser_window: Some(2), ..original.clone() });
+        assert_eq!(current(&st, 2).iter().map(|w| w.hwnd).collect::<Vec<_>>(), [2]);
+        assert!(current(&st, 1).is_empty());
+        st.track.as_mut().unwrap().browser_window = Some(3);
+        assert!(current(&st, 2).is_empty());
+        st.track = Some(original);
         let only = current(&st, 2);
         let player = target(&only, None).unwrap();
         assert!(player.minimized);

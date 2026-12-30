@@ -52,8 +52,16 @@ fn entry(data: &[u8], urls: &[String]) -> Option<(usize, usize)> {
 }
 
 pub(super) fn cached(id: &str) -> Option<Pixels> {
+    from_cache(id, r"Yandex\YandexBrowser\User Data\Default\Cache\Cache_Data")
+}
+
+pub(super) fn chrome(id: &str) -> Option<Pixels> {
+    from_cache(id, r"Google\Chrome\User Data\Default\Cache\Cache_Data")
+}
+
+fn from_cache(id: &str, path: &str) -> Option<Pixels> {
     let base = std::env::var_os("LOCALAPPDATA")?;
-    let dir = Path::new(&base).join(r"Yandex\YandexBrowser\User Data\Default\Cache\Cache_Data");
+    let dir = Path::new(&base).join(path);
     let file = File::open(dir.join("data_1")).ok()?;
     let mut data = Vec::new();
     file.take(HEADER as u64 + 256 * 65536).read_to_end(&mut data).ok()?;
@@ -82,6 +90,9 @@ fn cache_key_must_match_the_exact_thumbnail() {
     data[32..36].copy_from_slice(&(key.len() as u32).to_le_bytes());
     data[96..96 + key.len()].copy_from_slice(key.as_bytes());
     assert_eq!(entry(&data, &urls), Some((0, 0)));
+    let other = [urls[0].replace("abc_123-DEF", "abc_123-DEG")];
+    assert_eq!(entry(&data, &other), None);
+    assert!(body(Path::new(""), 0, 0).is_none());
     assert_eq!(entry(&data[..110], &urls), None);
     data[20] = 1;
     assert_eq!(entry(&data, &urls), None);
