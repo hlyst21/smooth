@@ -88,14 +88,17 @@ impl App {
     pub fn open_source(&mut self, revision: u64) {
         let foreground = wins::foreground();
         self.source = None;
-        self.windows();
+        if !self.windows() {
+            return;
+        }
         let choices = current(&self.st, revision);
         let Some(track) = &self.st.track else { return };
         if tray_source(track, revision, &choices) {
             let Some((window, pid)) = wins::hidden_spotify(&track.app) else { return };
             // Showing the HWND directly leaves Spotify's renderer suspended.
             // Let the client restore itself through its own tray icon.
-            let mut icons = self.st.tray.iter().filter(|i| i.available() && i.hwnd == window && tray::owner_pid(i) == pid);
+            // A live registration can use a different window of the same process.
+            let mut icons = self.st.tray.iter().filter(|i| i.available() && tray::owner_pid(i) == pid);
             let Some(icon) = icons.next().cloned() else { return };
             if icons.next().is_some() || wins::pid(util::hwnd(window)) != pid || wins::visible(window) {
                 return;
@@ -105,7 +108,7 @@ impl App {
                 return;
             }
             self.close(false);
-            if wins::foreground() != foreground {
+            if wins::foreground() != foreground || wins::pid(util::hwnd(window)) != pid || tray::owner_pid(&icon) != pid || wins::visible(window) {
                 return;
             }
             tray::click(&icon, tray::Click::Double, x, y, RECT { left: x, top: y, right: x + 1, bottom: y + 1 });
@@ -143,7 +146,7 @@ impl App {
             }
             None => return,
         };
-        if wins::foreground() != p.foreground || !matches!(self.panel(), Some(crate::state::What::Home)) {
+        if wins::foreground() != p.foreground || !self.music_card() {
             return;
         }
         let tab = match p.result.try_recv() {
@@ -155,7 +158,9 @@ impl App {
             }
             _ => None,
         };
-        self.windows();
+        if !self.windows() {
+            return;
+        }
         let choices = current(&self.st, p.revision);
         if p.unchanged(&choices) {
             self.activate_source(p.revision, tab);
@@ -231,6 +236,7 @@ mod tests {
             can_prev: false,
             can_toggle: true,
             can_seek: false,
+            source: Some(0),
             sources: 2,
             browser_window: None,
         });

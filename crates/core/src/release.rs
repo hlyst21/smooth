@@ -54,9 +54,8 @@ pub enum Note {
 pub struct Release {
     pub version: Version,
     pub notes: Vec<Note>,
-    /// Where the program can be fetched, and the same for somebody who has signed in.
+    /// Where the program can be fetched.
     pub url: String,
-    pub api: String,
     pub size: u64,
     /// SHA-256 in small hexadecimal letters.
     pub sum: String,
@@ -67,7 +66,7 @@ pub struct Release {
 pub fn read(json: &str) -> Option<Release> {
     let v: Value = serde_json::from_str(json).ok()?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    if ["draft", "prerelease"].iter().any(|k| v.get(k).and_then(Value::as_bool).unwrap_or(false)) {
+    if ["draft", "prerelease"].iter().any(|k| v.get(k).and_then(Value::as_bool) != Some(false)) {
         return None;
     }
     let file = v.get("assets")?.as_array()?.iter().find(|a| text(a, "name") == FILE)?;
@@ -81,13 +80,12 @@ pub fn read(json: &str) -> Option<Release> {
         version,
         notes: notes(&text(&v, "body")),
         url: text(file, "browser_download_url"),
-        api: text(file, "url"),
         size: file.get("size")?.as_u64()?,
         sum: digest.strip_prefix("sha256:")?.into(),
         page: text(&v, "html_url"),
     };
     let ours = r.url == format!("https://github.com/{REPO}/releases/download/{tag}/{FILE}")
-        && r.api.strip_prefix(&format!("https://api.github.com/repos/{REPO}/releases/assets/")).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        && text(file, "url").strip_prefix(&format!("https://api.github.com/repos/{REPO}/releases/assets/")).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
         && r.page == format!("https://github.com/{REPO}/releases/tag/{tag}");
     let whole = r.sum.len() == 64 && r.sum.bytes().all(|b| b.is_ascii_hexdigit()) && (1..=LARGEST).contains(&r.size);
     (ours && whole).then_some(r)
@@ -185,6 +183,9 @@ mod tests {
         read(&v.to_string())
     }
 
+    /// The fork publishes just smooth.exe.
+    const OTHER: &str = "smooth-arm64.exe";
+
     #[test]
     fn versions() {
         let v = |s| Version::parse(s);
@@ -204,6 +205,15 @@ mod tests {
         assert!(r.sum.starts_with("ba7816bf"));
         assert_eq!(r.notes, [Note::Head("New".into()), Note::Item("Updates from the program itself, with notes".into()), Note::Item("Second".into()), Note::Text("Thanks!".into())]);
     }
+    #[test]
+    fn selects_only_the_fork_executable() {
+        let r = answer(|v| {
+            let mut other = v["assets"][0].clone();
+            (other["name"], other["size"]) = (OTHER.into(), 1.into());
+            v["assets"].as_array_mut().unwrap().insert(0, other);
+        });
+        assert_eq!(r.unwrap().size, 3_000_000);
+    }
     /// Whatever cannot be checked, or comes from somewhere else, is not offered.
     #[test]
     fn not_a_release() {
@@ -211,12 +221,16 @@ mod tests {
             assert_eq!(answer(|v| v["tag_name"] = tag.into()), None);
         }
         assert_eq!(answer(|v| v["draft"] = true.into()), None);
+        assert_eq!(answer(|v| v["prerelease"] = Value::Null), None);
+        assert_eq!(answer(|v| v["html_url"] = "https://github.com/hlyst21/smooth/releases/tag/v0.3.0-fork.2".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["url"] = "https://api.github.com/repos/fursonek/smooth/releases/assets/1".into()), None);
         assert_eq!(answer(|v| v["prerelease"] = true.into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["name"] = "smooth-arm64.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["name"] = OTHER.into()), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = Value::Null), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = "sha256:12".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["size"] = (1u64 << 40).into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/fursonek/smooth/releases/download/v0.3.0-fork.1/smooth.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/hlyst21/smooth/releases/download/v0.3.0-fork.2/smooth.exe".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/hlyst21/smooth-shell/releases/download/v0.3.0-fork.1/smooth.exe".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/hlyst21/smooth/releases/download/v0.3.0-fork.1/smooth.exe".into()), None);
         assert_eq!(read(r#"{"message": "Not Found"}"#), None);

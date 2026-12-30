@@ -280,9 +280,17 @@ fn scan(ui: &IUIAutomation, windows: &wins::Lister, sources: &Sources, mut previ
     if sources.is_empty() {
         return vec![];
     }
-    let pages: Vec<_> = windows
-        .list()
+    let Some(list) = windows.list(false) else {
+        // An incomplete enumeration cannot confirm a seek or a new binding.
+        previous.retain(|s| sources.iter().any(|(key, _)| *key == s.binding.key));
+        for saved in &mut previous {
+            saved.binding.uncertain = true;
+        }
+        return previous;
+    };
+    let pages: Vec<_> = list
         .into_iter()
+        .map(|(w, _)| w)
         .filter(|w| !w.minimized && w.exe.to_ascii_lowercase().ends_with(r"\chrome.exe") && w.title.contains("YouTube"))
         .filter_map(|w| page(ui, w.hwnd, &previous).ok().flatten())
         .collect();

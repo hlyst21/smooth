@@ -232,6 +232,7 @@ impl Monitor {
             can_prev: false,
             can_seek: false,
             can_toggle: toggle.is_some(),
+            source: None,
             sources: 0,
             browser_window,
         })
@@ -285,7 +286,10 @@ pub(crate) fn watch_browser(wake: Sender<Cmd>) -> (Receiver<Option<Track>>, Send
             }
             let app = output.clone().or_else(|| monitor.last.as_ref().map(|t| t.app.clone()));
             let next = app.and_then(|exe| {
-                let handles: Vec<_> = windows.list().iter().filter(|w| w.exe.eq_ignore_ascii_case(&exe)).map(|w| w.hwnd).collect();
+                let Some(list) = windows.list(false) else {
+                    return monitor.last.clone().map(|t| Track { can_toggle: false, ..t });
+                };
+                let handles: Vec<_> = list.iter().filter(|(w, _)| w.exe.eq_ignore_ascii_case(&exe)).map(|(w, _)| w.hwnd).collect();
                 let sampled = monitor.sample(&exe, &handles, output.is_some(), cmd);
                 // Losing the audio indicator, the selected tab or a UIA element does not
                 // mean another player started. Keep the last card without stale controls.
@@ -354,7 +358,7 @@ mod tests {
         assert!(may_toggle(pause, 10, true));
         assert!(!may_toggle(pause, 11, true));
         assert!(!may_toggle(pause, 10, false));
-        assert!(!may_toggle(Cmd::Toggle, 10, true));
+        assert!(!may_toggle(Cmd::Toggle(10), 10, true));
     }
 
     #[test]

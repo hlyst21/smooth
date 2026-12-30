@@ -50,13 +50,6 @@ pub fn clean_beside(exe: &Path) {
     }
 }
 
-/// GitHub shows a private repository only to those who have signed in, and `gh` has, if it is there.
-/// Smooth itself never sees a password or a token.
-fn gh(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("gh").arg("api").args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).output().ok()?;
-    out.status.success().then_some(out.stdout)
-}
-
 impl Update {
     pub fn check_on_tick(&self, link: &Link, automatic: bool) -> bool {
         automatic && !self.busy() && look(link)
@@ -69,6 +62,22 @@ impl Update {
         self.stage = Stage::Looking;
         true
     }
+
+    /// Only the "Update now" action starts a download. A check merely reports the release.
+    pub fn install(&mut self, link: &Link, trial: bool) -> bool {
+        let Some(r) = self.confirm() else { return false };
+        fetch(link, r, trial);
+        true
+    }
+
+    fn confirm(&mut self) -> Option<Release> {
+        if self.busy() {
+            return None;
+        }
+        let r = self.newer()?.clone();
+        self.stage = Stage::Fetching(0.0);
+        Some(r)
+    }
 }
 
 fn look(link: &Link) -> bool {
@@ -77,21 +86,21 @@ fn look(link: &Link) -> bool {
     }
     let link = link.clone();
     thread("update", move || {
-        let path = format!("repos/{REPO}/releases/latest");
-        let text = match web::get(&format!("https://api.github.com/{path}")) {
-            Err(e) if web::missing(&e) => Ok(gh(&[&path]).map(|b| String::from_utf8_lossy(&b).into_owned())),
-            r => r.map(Some),
-        };
-        link.send(Msg::Release(match text {
-            Ok(t) => t.and_then(|t| release::read(&t)).map_or(Answer::Nothing, Answer::Newest),
-            Err(_) => Answer::Silence,
-        }));
+        link.send(Msg::Release(latest(web::get)));
     });
     true
 }
 
+fn latest(get: impl FnOnce(&str) -> windows::core::Result<String>) -> Answer {
+    match get(&format!("https://api.github.com/repos/{REPO}/releases/latest")) {
+        Ok(t) => release::read(&t).map_or(Answer::Nothing, Answer::Newest),
+        Err(e) if web::missing(&e) => Answer::Nothing,
+        Err(_) => Answer::Silence,
+    }
+}
+
 /// Fetch it and put it in place. When that has worked, this program only has to end.
-pub fn fetch(link: &Link, r: Release, trial: bool) {
+fn fetch(link: &Link, r: Release, trial: bool) {
     if !ENABLED {
         return;
     }
@@ -110,13 +119,11 @@ fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
             link.send(Msg::Fetched(p as f32 / 100.0));
         }
     };
-    let b = match web::fetch(&r.url, LARGEST as usize, part) {
-        Err(e) if web::missing(&e) => {
-            let path = r.api.strip_prefix("https://api.github.com/").unwrap_or(&r.api);
-            gh(&["-H", "Accept: application/octet-stream", path]).ok_or(e.message())?
-        }
-        b => b.map_err(|e| e.message())?,
-    };
+    verify(r, web::fetch(&r.url, LARGEST as usize, part))
+}
+
+fn verify(r: &Release, result: windows::core::Result<Vec<u8>>) -> Result<Vec<u8>, String> {
+    let b = result.map_err(|e| e.message())?;
     if b.len() as u64 != r.size || sha256(&b) != r.sum {
         return Err(tr("What arrived is not what was published").into());
     }
@@ -127,10 +134,10 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     if !ENABLED {
         return Err(tr("Self-update disabled").into());
     }
-    replace_file(exe, bytes, r, trial)
+    replace_file(exe, bytes, r, trial, says)
 }
 
-fn replace_file(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), String> {
+fn replace_file(exe: &Path, bytes: &[u8], r: &Release, trial: bool, says: impl FnOnce(&Path) -> Option<String>) -> Result<(), String> {
     let (new, old) = (new(exe), old(exe));
     let write = || {
         use std::io::Write;
@@ -188,20 +195,22 @@ fn wait(p: &mut Child, time: Duration) -> Option<bool> {
     }
 }
 
+/// smooth.old.exe → smooth.exe. Check before even waiting for another process.
+fn handover_target(me: &Path) -> Option<PathBuf> {
+    if !ENABLED {
+        return None;
+    }
+    let exe = me.with_extension("").with_extension("exe");
+    (exe != me).then_some(exe)
+}
+
 /// The old program, started under its new name: wait for the running copy to end, start the new one,
 /// and take its place again if it ends badly or never gets anywhere.
 pub fn hand_over(pid: u32, version: &str, args: &[String]) {
-    if !ENABLED {
-        return;
-    }
+    let me = exe();
+    let Some(exe) = handover_target(&me) else { return };
     if !guard::ended(pid, Duration::from_secs(20)) {
         smooth_platform::wins::end(pid);
-    }
-    let me = exe();
-    // smooth.old.exe → smooth.exe
-    let exe = me.with_extension("").with_extension("exe");
-    if exe == me {
-        return;
     }
     let start = || Command::new(&exe).args(args).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
     let ok = start().is_ok_and(|mut p| match wait(&mut p, Duration::from_secs(20)) {
@@ -232,6 +241,36 @@ mod tests {
     #[cfg(not(feature = "fork-updates"))]
     use std::sync::mpsc::TryRecvError;
 
+    fn published() -> Release {
+        let answer = latest(|url| {
+            assert_eq!(url, "https://api.github.com/repos/hlyst21/smooth/releases/latest");
+            Ok(serde_json::json!({
+                "tag_name": "v9.9.9-fork.1", "draft": false, "prerelease": false,
+                "html_url": "https://github.com/hlyst21/smooth/releases/tag/v9.9.9-fork.1",
+                "assets": [{
+                    "name": "smooth.exe", "size": 3, "digest": format!("sha256:{}", sha256(b"abc")),
+                    "url": "https://api.github.com/repos/hlyst21/smooth/releases/assets/1",
+                    "browser_download_url": "https://github.com/hlyst21/smooth/releases/download/v9.9.9-fork.1/smooth.exe",
+                }],
+            })
+            .to_string())
+        });
+        let Answer::Newest(r) = answer else { panic!("expected a release") };
+        r
+    }
+
+    #[test]
+    fn unavailable_releases_and_incomplete_downloads() {
+        let http = |code: i32| windows::core::Error::new(windows::core::HRESULT(0x8019_0000u32 as i32 | code), format!("HTTP {code}"));
+        assert!(matches!(latest(|_| Err(http(404))), Answer::Nothing));
+        assert!(matches!(latest(|_| Err(http(403))), Answer::Silence));
+        let r = published();
+        assert_eq!(verify(&r, Err(http(404))).unwrap_err(), "HTTP 404");
+        assert!(verify(&Release { size: 4, ..r.clone() }, Ok(b"abc".to_vec())).is_err());
+        assert!(verify(&r, Ok(b"abd".to_vec())).is_err());
+        assert_eq!(verify(&r, Ok(b"abc".to_vec())).unwrap(), b"abc");
+    }
+
     #[cfg(not(feature = "fork-updates"))]
     #[test]
     fn local_build_does_not_start_update_workers() {
@@ -243,9 +282,11 @@ mod tests {
         assert!(!state.check_now(&link));
         assert_eq!(state.stage, Stage::Rest);
         assert!(state.newer().is_none());
-        let r = Release { version: release::Version(9, 9, 9, 1), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
+        let r = published();
         state.release = Some(r.clone());
         assert!(state.newer().is_none());
+        assert!(!state.install(&link, false));
+        assert_eq!(state.stage, Stage::Rest);
         fetch(&link, r, false);
         drop(link);
         // A running worker would still hold a sender, a finished one would have sent a message.
@@ -260,7 +301,7 @@ mod tests {
         let exe = dir.join("smooth.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
         let bytes = std::fs::read(&exe).unwrap();
-        let r = Release { version: release::Version(9, 9, 9, 1), notes: vec![], url: String::new(), api: String::new(), size: bytes.len() as u64, sum: sha256(&bytes), page: String::new() };
+        let r = Release { size: bytes.len() as u64, sum: sha256(&bytes), ..published() };
         std::fs::write(new(&exe), b"untouched").unwrap();
         assert_eq!(replace(&exe, &bytes, &r, false).unwrap_err(), "Self-update disabled");
         assert_eq!(std::fs::read(new(&exe)).unwrap(), b"untouched");
@@ -274,12 +315,17 @@ mod tests {
     fn public_build_only_offers_newer_revisions() {
         let own = release::Version::own();
         let mut state = Update::default();
-        let mut r = Release { version: own, notes: vec![], url: String::new(), api: String::new(), size: 1, sum: String::new(), page: String::new() };
+        let mut r = Release { version: own, ..published() };
         state.release = Some(r.clone());
         assert!(state.newer().is_none());
+        assert!(state.confirm().is_none());
         r.version.3 += 1;
         state.release = Some(r.clone());
         assert_eq!(state.newer(), Some(&r));
+        assert_eq!(state.stage, Stage::Rest);
+        assert_eq!(state.confirm(), Some(r.clone()));
+        assert_eq!(state.stage, Stage::Fetching(0.0));
+        assert!(state.confirm().is_none());
         r.version.3 = 0;
         state.release = Some(r);
         assert!(state.newer().is_none());
@@ -289,7 +335,8 @@ mod tests {
     fn names_of_the_files() {
         let exe = Path::new(r"C:\Some.folder\smooth.exe");
         assert_eq!(new(exe), Path::new(r"C:\Some.folder\smooth.new.exe"));
-        assert_eq!(old(exe).with_extension("").with_extension("exe"), exe);
+        assert_eq!(handover_target(&old(exe)).as_deref(), cfg!(feature = "fork-updates").then_some(exe));
+        assert_eq!(handover_target(exe), None);
     }
     /// Two updates in a row: the second one waits for the watch of the first to end.
     #[test]
@@ -315,8 +362,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("smooth.exe");
         std::fs::write(&exe, "the old one").unwrap();
-        let r = Release { version: release::Version(9, 9, 9, 1), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
-        assert!(replace_file(&exe, b"not a program", &r, false).is_err());
+        let r = published();
+        assert!(replace_file(&exe, b"not a program", &r, false, says).is_err());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the old one");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(replace_file(&exe, b"abc", &r, false, |_| Some("Smooth 9.9.9-fork.2".into())).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the old one");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
