@@ -167,6 +167,47 @@ fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
     items.next().is_none().then_some(first)
 }
 
+fn audible_title(name: &str) -> Option<&str> {
+    // Grouped tabs wrap the title and its audio status in a localized label.
+    let inner = ["вкладка \"", "tab \""].iter().find_map(|prefix| name.strip_prefix(prefix)?.rsplit_once('"').map(|(title, _)| title));
+    let (title, audible) = label(inner.unwrap_or(name));
+    audible.then(|| without_counter(title))
+}
+
+fn preview_playing(ui: &IUIAutomation, document: &IUIAutomationElement) -> Option<bool> {
+    unsafe {
+        let id = ui.CreatePropertyCondition(UIA_AutomationIdPropertyId, &"inline-preview-player".into()).ok()?;
+        let preview = document.FindFirst(TreeScope_Descendants, &id).ok()?;
+        playback::playing_mode(&preview.CurrentClassName().ok()?.to_string())
+    }
+}
+
+// A tab that kept playing while YouTube paused is not a new start.
+// Compare tab identities, since Chromium changes the accessible labels.
+fn new_audio<T>(before: &[T], now: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
+    only(now.iter().filter(|tab| !before.iter().any(|old| same(old, tab)))).is_some()
+}
+
+fn competing_tabs(ui: &IUIAutomation, windows: &[isize], main: &Tab) -> Option<Vec<Tab>> {
+    let tabs = collect(windows, Instant::now() + Duration::from_millis(400)).ok()?;
+    if tabs.is_empty() {
+        return None;
+    }
+    Some(tabs.into_iter().filter(|tab| audible_title(&tab.name).is_some() && !same_tab(ui, main, tab)).collect())
+}
+
+fn conflicts(video: &Video, track: &Track) -> bool {
+    (video.duration - track.duration).abs() >= 1.1 || (video.position - track.now()).abs() > 2.5
+}
+
+fn active_preview(video: &Video, track: &Track, read: impl FnOnce() -> Option<bool>) -> bool {
+    track.playing && (!video.playing || conflicts(video, track)) && read() == Some(true)
+}
+
+fn check_other_tabs(video: &Video, track: &Track, preview: bool) -> bool {
+    track.playing && conflicts(video, track) && !preview
+}
+
 fn unclaimed_page<'a>(videos: impl Iterator<Item = &'a Video>, owners: &[Option<u64>], sources: &Sources, track: &Track) -> Option<usize> {
     let (index, video) = only(videos.enumerate().filter(|(_, v)| v.matches(track)))?;
     if owners.get(index)?.is_some() || sources.iter().filter(|(_, t)| video.matches(t)).count() != 1 {
@@ -181,12 +222,13 @@ pub(crate) struct Binding {
     pub(crate) token: u64,
     window: isize,
     video: Video,
+    pub(crate) preview: bool,
     uncertain: bool,
 }
 
 impl Binding {
-    pub(crate) fn can_seek(&self) -> bool {
-        !self.uncertain
+    pub(crate) fn confirmed(&self) -> bool {
+        !self.uncertain && !self.preview
     }
 
     pub(crate) fn playing(&self) -> bool {
@@ -195,9 +237,9 @@ impl Binding {
 
     pub(crate) fn apply(&self, track: &mut Track) {
         let v = &self.video;
-        if v.cover.is_some() || track.title != v.title || track.artist != v.artist {
-            track.cover.clone_from(&v.cover);
-        }
+        // SMTC can still have the previous site's artwork even after both
+        // text fields match. Only the cache lookup is keyed by this video ID.
+        track.cover.clone_from(&v.cover);
         track.title.clone_from(&v.title);
         track.artist.clone_from(&v.artist);
         track.browser_window = Some(self.window);
@@ -205,13 +247,19 @@ impl Binding {
         track.position = v.position;
         track.at = v.at;
         track.duration = v.duration;
-        track.can_seek &= !self.uncertain;
+        if !self.confirmed() {
+            track.can_seek = false;
+            track.can_toggle = false;
+            track.can_next = false;
+            track.can_prev = false;
+        }
     }
 }
 
 struct Saved {
     page: Page,
     binding: Binding,
+    other_audio: Option<Vec<Tab>>,
 }
 
 fn same_tab(ui: &IUIAutomation, a: &Tab, b: &Tab) -> bool {
@@ -219,6 +267,28 @@ fn same_tab(ui: &IUIAutomation, a: &Tab, b: &Tab) -> bool {
 }
 
 impl Saved {
+    fn handoff(&mut self, ui: &IUIAutomation, windows: &[isize], track: &Track, page: Option<&Page>) -> bool {
+        // Recheck just the previously audible tabs between changes of source.
+        if let Some(others) = &mut self.other_audio {
+            others.retain(|tab| unsafe { tab.element.CurrentName() }.map_or(true, |name| audible_title(&normalize(&name.to_string())).is_some()));
+        }
+        let main = page.unwrap_or(&self.page);
+        let sample = page.map_or(&self.binding.video, |p| &p.video);
+        self.binding.preview = active_preview(sample, track, || preview_playing(ui, &main.document));
+        if !check_other_tabs(sample, track, self.binding.preview) {
+            if self.other_audio.is_none() {
+                self.other_audio = competing_tabs(ui, windows, &main.tab);
+            }
+            return false;
+        }
+        let Some(now) = competing_tabs(ui, windows, &main.tab) else { return false };
+        // Remember ambiguous observations too. If two tabs start together,
+        // one of them going silent later must not look like a start.
+        let started = self.other_audio.as_ref().is_some_and(|before| new_audio(before, &now, |a, b| same_tab(ui, a, b)));
+        self.other_audio = Some(now);
+        started
+    }
+
     fn current_url(&self) -> Option<String> {
         unsafe {
             let address: IUIAutomationValuePattern = self.page.document.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
@@ -228,7 +298,7 @@ impl Saved {
 
     fn select(&self, deadline: Instant) {
         let tab = &self.page.tab;
-        if self.binding.uncertain || !wait_for_window(tab.window, wins::foreground(), deadline) {
+        if !self.binding.confirmed() || !wait_for_window(tab.window, wins::foreground(), deadline) {
             return;
         }
         if self.current_url().as_deref().and_then(playback::video_id) != Some(self.binding.video.id.as_str()) {
@@ -252,13 +322,25 @@ impl Saved {
 }
 
 impl Binding {
+    fn visible(key: u64, token: u64, window: isize, mut video: Video, track: &Track, previous: Option<&Video>) -> Self {
+        // The visible main player still supplies its own clock and play state
+        // while SMTC points at a preview or an ambiguous second player.
+        let uncertain = conflicts(&video, track);
+        if !uncertain {
+            video.reconcile(track, previous);
+        }
+        Self { key, token, window, video, uncertain, preview: false }
+    }
+
     fn background(&mut self, track: &Track, url: Option<&str>, hidden: bool, main_playing: bool) -> bool {
         let id = url.and_then(playback::video_id);
         if url.is_some() && id.is_none() {
             return false;
         }
         let v = &mut self.video;
-        let changed = id.is_some_and(|id| id != v.id) || (v.duration - track.duration).abs() >= 1.1;
+        // A hidden YouTube clock freezes. A position delta alone cannot
+        // distinguish a seek on this tab from a conflicting session.
+        let changed = id.is_some_and(|id| id != v.id) || (v.duration - track.duration).abs() >= 1.1 || (!track.title.is_empty() && track.title != v.title && conflicts(v, track));
         self.uncertain = changed || id.is_none();
         if changed || (id.is_none() && track.position + 1. < v.position) {
             v.playing = false;
@@ -276,7 +358,15 @@ impl Binding {
     }
 }
 
-fn scan(ui: &IUIAutomation, windows: &wins::Lister, sources: &Sources, mut previous: Vec<Saved>, token: &mut u64) -> Vec<Saved> {
+#[derive(Default)]
+struct History {
+    token: u64,
+    // Keep the last transition across coalesced scans until the consumer sees it.
+    start: Option<(u64, u64)>,
+    sources: Sources,
+}
+
+fn scan(ui: &IUIAutomation, windows: &wins::Lister, sources: &Sources, mut previous: Vec<Saved>, history: &mut History, refresh: bool) -> Vec<Saved> {
     if sources.is_empty() {
         return vec![];
     }
@@ -288,20 +378,23 @@ fn scan(ui: &IUIAutomation, windows: &wins::Lister, sources: &Sources, mut previ
         }
         return previous;
     };
-    let pages: Vec<_> = list
-        .into_iter()
-        .map(|(w, _)| w)
-        .filter(|w| !w.minimized && w.exe.to_ascii_lowercase().ends_with(r"\chrome.exe") && w.title.contains("YouTube"))
-        .filter_map(|w| page(ui, w.hwnd, &previous).ok().flatten())
-        .collect();
+    let chrome: Vec<_> = list.iter().map(|(w, _)| w).filter(|w| w.exe.to_ascii_lowercase().ends_with(r"\chrome.exe")).collect();
+    let handles: Vec<_> = chrome.iter().map(|w| w.hwnd).collect();
+    let playing = only(sources.iter().filter(|(_, t)| t.playing)).map(|(key, _)| *key);
+    let pages: Vec<_> = chrome.into_iter().filter(|w| !w.minimized && w.title.contains("YouTube")).filter_map(|w| page(ui, w.hwnd, &previous).ok().flatten()).collect();
     // Reserve known tabs before matching any new sessions. A seek can make
     // the old timeline disagree with the tab even when its ID is unchanged.
     let owners: Vec<_> = pages.iter().map(|p| previous.iter().find(|s| sources.iter().any(|(key, _)| *key == s.binding.key) && same_tab(ui, &p.tab, &s.page.tab)).map(|s| s.binding.key)).collect();
     let mut out = Vec::new();
     for (key, track) in sources {
-        let old = previous.iter().position(|s| s.binding.key == *key).map(|i| previous.swap_remove(i));
+        let mut old = previous.iter().position(|s| s.binding.key == *key).map(|i| previous.swap_remove(i));
         // Require a unique pairing in both directions. Two sessions can share an app or even a video.
         let known = pages.iter().zip(&owners).find(|(_, owner)| **owner == Some(*key)).map(|(p, _)| p);
+        if (!track.playing || playing == Some(*key)) && old.as_mut().is_some_and(|s| s.handoff(ui, &handles, track, known)) {
+            history.token += 1;
+            history.start = Some((*key, history.token));
+            continue;
+        }
         let hidden = old.as_ref().and_then(|s| {
             let page = &s.page;
             if known.is_some() || playback::video_id(&s.current_url()?)? == page.video.id {
@@ -318,17 +411,21 @@ fn scan(ui: &IUIAutomation, windows: &wins::Lister, sources: &Sources, mut previ
         });
         let confirmed = known.zip(old.as_ref()).and_then(|(p, s)| {
             let last = &s.page.video;
-            let matches = if last.id == p.video.id { (track.duration - p.video.duration).abs() < 1.1 } else { p.video.follows(last, track) };
+            let matches = if last.id == p.video.id { !conflicts(&p.video, track) } else { p.video.follows(last, track) };
             matches.then_some(p)
         });
-        let candidate = hidden.as_ref().or(confirmed).or_else(|| {
-            let p = &pages[unclaimed_page(pages.iter().map(|p| &p.video), &owners, sources, track)?];
-            // Don't replace a hidden binding with another paused tab at the same timestamp.
-            if old.as_ref().is_some_and(|s| !p.video.playing && (s.binding.video.duration - track.duration).abs() < 1.1) {
-                return None;
-            }
-            Some(p)
-        });
+        let candidate = hidden
+            .as_ref()
+            .or(confirmed)
+            .or_else(|| {
+                let p = &pages[unclaimed_page(pages.iter().map(|p| &p.video), &owners, sources, track)?];
+                // Don't replace a hidden binding with another paused tab at the same timestamp.
+                if old.as_ref().is_some_and(|s| !p.video.playing && (s.binding.video.duration - track.duration).abs() < 1.1) {
+                    return None;
+                }
+                Some(p)
+            })
+            .or_else(|| known.filter(|p| old.as_ref().is_some_and(|s| s.binding.video.id == p.video.id)));
         let Some(p) = candidate else {
             if let Some(mut saved) = old {
                 if saved.retain(ui, track) {
@@ -337,19 +434,26 @@ fn scan(ui: &IUIAutomation, windows: &wins::Lister, sources: &Sources, mut previ
             }
             continue;
         };
-        let same = old.as_ref().filter(|s| same_tab(ui, &p.tab, &s.page.tab) && s.binding.video.id == p.video.id);
+        let same = old.as_mut().filter(|s| same_tab(ui, &p.tab, &s.page.tab) && s.binding.video.id == p.video.id);
         let mut video = p.video.clone();
-        video.reconcile(track, same.map(|s| &s.binding.video));
-        let identity = if let Some(last) = same {
+
+        let (identity, other_audio) = if let Some(last) = same {
             video.cover = last.binding.video.cover.clone();
-            last.binding.token
+            (last.binding.token, last.other_audio.take())
         } else {
-            *token += 1;
-            video.cover = thumbnail::chrome(&video.id).map(Arc::new);
-            *token
+            history.token += 1;
+            if video.playing && (old.is_some() || history.sources.iter().any(|(k, t)| k == key && t.playing && (t.duration - video.duration).abs() >= 1.1)) {
+                history.start = Some((*key, history.token));
+            }
+            (history.token, competing_tabs(ui, &handles, &p.tab))
         };
-        let binding = Binding { key: *key, token: identity, window: p.tab.window, video, uncertain: false };
-        out.push(Saved { page: p.clone(), binding });
+        if video.cover.is_none() && (refresh || old.as_ref().is_none_or(|s| s.binding.token != identity)) {
+            video.cover = thumbnail::chrome(&video.id).map(Arc::new);
+        }
+        let previous = old.as_ref().map(|s| &s.binding).filter(|b| b.token == identity);
+        let mut binding = Binding::visible(*key, identity, p.tab.window, video, track, previous.map(|b| &b.video));
+        binding.preview = previous.map_or_else(|| active_preview(&binding.video, track, || preview_playing(ui, &p.document)), |b| b.preview);
+        out.push(Saved { page: p.clone(), binding, other_audio });
     }
     out
 }
@@ -357,13 +461,14 @@ fn scan(ui: &IUIAutomation, windows: &wins::Lister, sources: &Sources, mut previ
 type Sources = Vec<(u64, Track)>;
 
 enum Request {
-    Scan(u64, Sources),
+    Scan(u64, Sources, bool),
     Select { token: u64, window: isize, deadline: Instant },
 }
 
 pub(crate) struct Chrome {
     tx: Sender<Request>,
-    rx: Receiver<(u64, Vec<Binding>)>,
+    rx: Receiver<(u64, Vec<Binding>, Option<(u64, u64)>)>,
+    last_start: Option<(u64, u64)>,
     generation: u64,
     bindings: Vec<Binding>,
     pending: Option<Instant>,
@@ -378,12 +483,12 @@ impl Chrome {
             let Ok(ui) = (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }) else { return };
             let windows = wins::Lister::default();
             let mut saved = Vec::new();
-            let mut token = 0;
+            let mut history = History::default();
             while let Ok(first) = work.recv() {
                 let mut latest = None;
                 for request in std::iter::once(first).chain(work.try_iter()) {
                     match request {
-                        Request::Scan(generation, sources) => latest = Some((generation, sources)),
+                        Request::Scan(generation, sources, refresh) => latest = Some((generation, sources, refresh)),
                         Request::Select { token, window, deadline } => {
                             if let Some(s) = saved.iter().find(|s: &&Saved| s.binding.token == token && s.binding.window == window) {
                                 s.select(deadline);
@@ -391,15 +496,16 @@ impl Chrome {
                         }
                     }
                 }
-                let Some((generation, sources)) = latest else { continue };
-                saved = scan(&ui, &windows, &sources, saved, &mut token);
+                let Some((generation, sources, refresh)) = latest else { continue };
+                saved = scan(&ui, &windows, &sources, saved, &mut history, refresh);
+                history.sources = sources;
                 let bindings = saved.iter().map(|s| s.binding.clone()).collect();
-                if send.send((generation, bindings)).is_err() || wake.send(Cmd::Chrome).is_err() {
+                if send.send((generation, bindings, history.start)).is_err() || wake.send(Cmd::Chrome).is_err() {
                     break;
                 }
             }
         });
-        Self { tx, rx, generation: 0, bindings: vec![], pending: None, next: None }
+        Self { tx, rx, last_start: None, generation: 0, bindings: vec![], pending: None, next: None }
     }
 
     pub(crate) fn select(&self, token: u64, window: isize, deadline: Instant) {
@@ -418,7 +524,7 @@ impl Chrome {
         self.pending.is_some()
     }
 
-    pub(crate) fn request(&mut self, sources: Sources) {
+    pub(crate) fn request(&mut self, sources: Sources, refresh: bool) {
         self.generation += 1;
         if sources.is_empty() {
             self.pending = None;
@@ -430,13 +536,18 @@ impl Chrome {
             self.pending.get_or_insert_with(|| Instant::now() + Duration::from_millis(700));
             self.next = Some(Instant::now() + Duration::from_millis(1500));
         }
-        let _ = self.tx.send(Request::Scan(self.generation, sources));
+        let _ = self.tx.send(Request::Scan(self.generation, sources, refresh));
     }
 
-    pub(crate) fn receive(&mut self) -> bool {
+    pub(crate) fn receive(&mut self) -> (bool, Option<u64>) {
         let mut accepted = false;
-        for (generation, bindings) in self.rx.try_iter() {
+        let mut started = None;
+        for (generation, bindings, start) in self.rx.try_iter() {
             if self.generation == generation {
+                if self.last_start != start {
+                    self.last_start = start;
+                    started = start.map(|(key, _)| key);
+                }
                 self.bindings = bindings;
                 self.pending = None;
                 accepted = true;
@@ -445,7 +556,7 @@ impl Chrome {
         if self.pending.is_some_and(|t| t <= Instant::now()) {
             self.pending = None;
         }
-        accepted
+        (accepted, started)
     }
 }
 
@@ -455,6 +566,7 @@ pub(crate) fn fixture(track: &Track) -> Binding {
         key: 1,
         token: 2,
         window: 123,
+        preview: false,
         uncertain: false,
         video: Video {
             id: "abc_123-xyz".into(),
@@ -472,6 +584,124 @@ pub(crate) fn fixture(track: &Track) -> Binding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_and_delayed_resume_do_not_switch_on_metadata_alone() {
+        let main = crate::media::tests::paused_track();
+        let mut binding = fixture(&main);
+        let mut reported = Track { title: "Recommendation".into(), duration: 300., ..main.clone() };
+        assert!(!check_other_tabs(&binding.video, &reported, false));
+        reported.playing = true;
+        assert!(!check_other_tabs(&binding.video, &reported, true));
+        // No preview element does not establish a start on its own.
+        assert!(check_other_tabs(&binding.video, &reported, false));
+        assert!(!new_audio(&[7], &[7], i32::eq));
+        assert!(new_audio(&[], &[7], i32::eq));
+        for playing in [false, true] {
+            let sample = Video { playing, ..fixture(&main).video };
+            binding = Binding::visible(1, 2, 123, sample, &reported, Some(&binding.video));
+            assert!(!binding.confirmed());
+            let mut shown = reported.clone();
+            binding.apply(&mut shown);
+            assert_eq!(shown.title, main.title);
+            assert_eq!(shown.position, main.position);
+            assert_eq!(shown.playing, playing);
+        }
+        reported.can_next = true;
+        binding.apply(&mut reported);
+        assert!(!reported.can_toggle && !reported.can_seek && !reported.can_next);
+    }
+
+    #[test]
+    fn ambiguous_audio_with_equal_duration_does_not_confirm_commands() {
+        let main = crate::media::tests::paused_track();
+        let mut other = Track { title: "Other".into(), playing: true, position: main.position + 10., ..main.clone() };
+        assert!(!new_audio(&[], &[7, 8], i32::eq));
+        for title in [&main.title, &String::new()] {
+            let stale = Track { title: title.clone(), ..other.clone() };
+            assert!(!Binding::visible(1, 2, 123, fixture(&main).video, &stale, None).confirmed());
+        }
+        let mut binding = Binding::visible(1, 2, 123, fixture(&main).video, &other, None);
+        assert!(!binding.confirmed());
+        binding.background(&other, Some("https://www.youtube.com/watch?v=abc_123-xyz"), true, true);
+        assert!(!binding.confirmed());
+        binding.apply(&mut other);
+        assert!(!other.can_seek && !other.can_toggle);
+        assert_eq!(other.position, main.position);
+    }
+
+    #[test]
+    fn handoff_requires_new_audio_and_conflicting_content() {
+        let main = crate::media::tests::paused_track();
+        let video = fixture(&main).video;
+        let twitch = normalize(r#"Вкладка "(2) Channel - Twitch: воспроизводится аудио" входит в группу: Видео"#);
+        assert!(audible_title(&twitch).is_some());
+        assert!(audible_title("ordinary page - audio playing").is_some());
+        assert!(audible_title("ordinary page").is_none());
+        assert!(new_audio(&[], &[42], i32::eq));
+        assert!(!new_audio(&[42, 43], &[42], i32::eq));
+        assert!(!new_audio(&[], &[42, 43], i32::eq));
+        assert!(!new_audio(&[42], &[42], i32::eq));
+        for duration in [0., 14350., 14360.] {
+            let stream = Track { title: "Other".into(), duration, playing: true, ..main.clone() };
+            assert!(conflicts(&video, &stream));
+        }
+        let preview = Track { title: "Recommendation".into(), playing: true, ..main };
+        assert!(!conflicts(&video, &preview));
+        let mut binding = Binding::visible(1, 2, 123, video, &preview, None);
+        binding.preview = active_preview(&binding.video, &preview, || Some(true));
+        assert!(!binding.confirmed());
+        let mut shown = preview;
+        binding.apply(&mut shown);
+        assert!(!shown.can_seek && !shown.can_toggle);
+    }
+
+    #[test]
+    #[ignore = "requires a live Twitch stream as the only audible Chrome tab and a background YouTube tab"]
+    fn live_stream_releases_a_saved_youtube_tab() -> Result<()> {
+        use windows::Media::Control::{GlobalSystemMediaTransportControlsSessionManager, GlobalSystemMediaTransportControlsSessionPlaybackStatus};
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        let session = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.join()?.GetCurrentSession()?;
+        assert!(session.SourceAppUserModelId()?.to_string().eq_ignore_ascii_case("Chrome"));
+        let props = session.TryGetMediaPropertiesAsync()?.join()?;
+        assert_eq!(session.GetPlaybackInfo()?.PlaybackStatus()?, GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+        let timeline = session.GetTimelineProperties()?;
+        let duration = ((timeline.EndTime()?.Duration - timeline.StartTime()?.Duration) as f64 / 1e7).max(0.);
+        let stream = Track { title: props.Title()?.to_string(), artist: props.Artist()?.to_string(), playing: true, duration, ..crate::media::tests::paused_track() };
+        let ui = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+        let windows = wins::Lister::default();
+        let handles: Vec<_> = windows.list(false).unwrap().into_iter().filter(|(w, _)| w.exe.to_ascii_lowercase().ends_with(r"\chrome.exe")).map(|(w, _)| w.hwnd).collect();
+        let tabs = collect(&handles, Instant::now() + Duration::from_millis(400))?;
+        assert!(tabs.iter().filter_map(|t| audible_title(&t.name)).any(|name| name.ends_with(" - twitch")));
+        assert_eq!(tabs.iter().filter_map(|t| audible_title(&t.name)).count(), 1);
+        let tab = tabs.into_iter().find(|t| t.name.contains(" - youtube") && playback::selected(t) == Ok(false)).unwrap();
+        // The hidden document and its controls are unavailable. Without a
+        // confirmed handoff the old binding would survive this scan.
+        let binding = fixture(&crate::media::tests::paused_track());
+        let controls = Controls { bar: tab.element.clone(), heading: tab.element.clone(), artist: None };
+        let page = Page { document: tab.element.clone(), tab, controls, video: binding.video.clone() };
+        let mut saved = Saved { binding, page, other_audio: Some(vec![]) };
+        assert!(saved.retain(&ui, &stream));
+        let mut history = History { token: 2, ..Default::default() };
+        assert!(scan(&ui, &windows, &vec![(1, stream)], vec![saved], &mut history, false).is_empty());
+        assert_eq!(history.start, Some((1, 3)));
+        Ok(())
+    }
+
+    #[test]
+    fn returning_to_youtube_never_borrows_the_stream_avatar() {
+        let mut track = Track { artist: "Creator".into(), playing: true, ..crate::media::tests::paused_track() };
+        let mut binding = fixture(&track);
+        let avatar = Arc::new(Pixels { w: 1, h: 1, bgra: vec![1; 4] });
+        track.cover = Some(avatar.clone());
+        binding.apply(&mut track);
+        assert!(track.cover.is_none());
+        let video = Arc::new(Pixels { w: 1, h: 1, bgra: vec![2; 4] });
+        binding.video.cover = Some(video.clone());
+        track.cover = Some(avatar);
+        binding.apply(&mut track);
+        assert!(Arc::ptr_eq(track.cover.as_ref().unwrap(), &video));
+    }
+
     #[test]
     fn main_player_controls_time_and_metadata_even_when_windows_disagrees() {
         let mut main = crate::media::tests::paused_track();
@@ -516,10 +746,10 @@ mod tests {
         let background = Track { title: String::new(), position: main.position + 1., ..main.clone() };
         assert!(binding.background(&background, None, true, false));
         assert!(binding.playing());
-        assert!(!binding.can_seek());
+        assert!(!binding.confirmed());
         assert_eq!(binding.video.position, main.position);
         assert!(binding.background(&background, Some("https://www.youtube.com/watch?v=abc_123-xyz"), true, false));
-        assert!(binding.playing() && binding.can_seek());
+        assert!(binding.playing() && binding.confirmed());
     }
 
     #[test]
@@ -558,10 +788,10 @@ mod tests {
         b.background(&running, None, true, true);
         assert_eq!(b.video.position, 45.);
         assert!(b.playing());
-        assert!(!b.can_seek());
+        assert!(!b.confirmed());
         b.background(&Track { position: 0., ..running.clone() }, Some("https://www.youtube.com/watch?v=another-id1"), true, true);
         assert_eq!(b.video.position, 45.);
-        assert!(!b.can_seek() && !b.playing());
+        assert!(!b.confirmed() && !b.playing());
         let mut changed = fixture(&running);
         changed.video.id = "another-id".into();
         let next = Track { position: 0., title: "second".into(), ..running.clone() };
@@ -591,9 +821,9 @@ mod tests {
         let track = crate::media::tests::paused_track();
         let mut b = fixture(&track);
         assert!(b.background(&track, None, true, false));
-        assert!(!b.can_seek());
+        assert!(!b.confirmed());
         assert!(b.background(&track, Some("https://www.youtube.com/watch?v=abc_123-xyz"), true, false));
-        assert!(b.can_seek());
+        assert!(b.confirmed());
     }
 
     #[test]
@@ -601,22 +831,25 @@ mod tests {
         let main = crate::media::tests::paused_track();
         let (tx, requests) = channel();
         let (send, rx) = channel();
-        let mut c = Chrome { tx, rx, generation: 0, bindings: vec![], pending: None, next: None };
-        c.request(vec![(1, main.clone())]);
+        let mut c = Chrome { tx, rx, last_start: None, generation: 0, bindings: vec![], pending: None, next: None };
+        c.request(vec![(1, main.clone())], false);
         let mut stale = fixture(&main);
         stale.video.cover = Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![0; 4] }));
-        c.request(vec![(1, main.clone())]);
+        c.request(vec![(1, main.clone())], true);
         let mut new = fixture(&main);
         new.video.id = "replacement".into();
         new.token += 1;
-        send.send((2, vec![new])).unwrap();
-        send.send((1, vec![stale.clone()])).unwrap();
-        assert!(c.receive());
+        send.send((2, vec![new.clone()], Some((1, 3)))).unwrap();
+        send.send((1, vec![stale.clone()], Some((1, 2)))).unwrap();
+        assert_eq!(c.receive(), (true, Some(1)));
         assert!(c.get(1).unwrap().video.cover.is_none());
         assert_eq!(c.get(1).unwrap().video.id, "replacement");
-        c.request(vec![]);
-        send.send((2, vec![stale])).unwrap();
-        assert!(!c.receive());
+        c.request(vec![(1, main)], false);
+        send.send((3, vec![new], Some((1, 3)))).unwrap();
+        assert_eq!(c.receive(), (true, None));
+        c.request(vec![], false);
+        send.send((2, vec![stale], Some((1, 2)))).unwrap();
+        assert_eq!(c.receive(), (false, None));
         assert!(c.get(1).is_none());
         assert!(requests.try_iter().count() > 0);
     }

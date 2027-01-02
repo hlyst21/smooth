@@ -61,7 +61,7 @@ pub(super) fn video_id(url: &str) -> Option<&str> {
     (id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then_some(id)
 }
 
-fn playing_mode(class: &str) -> Option<bool> {
+pub(super) fn playing_mode(class: &str) -> Option<bool> {
     let has = |token| class.split_ascii_whitespace().any(|s| s == token);
     (has("html5-video-player") && !has("ad-showing") && !has("ended-mode") && has("playing-mode") != has("paused-mode")).then(|| has("playing-mode"))
 }
