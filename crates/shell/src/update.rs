@@ -152,16 +152,18 @@ fn replace_file(exe: &Path, bytes: &[u8], r: &Release, trial: bool, says: impl F
         return Err(tr("The new version does not start on this computer").into());
     }
     make_room(&old, Duration::from_secs(30));
-    // Windows lets a program that is running be renamed, but not overwritten.
-    let swapped = std::fs::rename(exe, &old).and_then(|_| std::fs::rename(&new, exe).inspect_err(|_| drop(std::fs::rename(&old, exe))));
-    swapped.map_err(|e| format!("{} {e}", tr("Smooth cannot change its own file:")))?;
+    swap_exe(exe, &new, &old).map_err(|e| format!("{} {e}", tr("Smooth cannot change its own file:")))?;
     let mut c = Command::new(&old);
     c.args(["--handover", &std::process::id().to_string(), &r.version.to_string()]).args(trial.then_some("--try"));
     c.creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn().map(drop).map_err(|e| {
-        let _ = std::fs::rename(exe, &new);
-        let _ = std::fs::rename(&old, exe);
+        let _ = swap_exe(exe, &old, &new);
         e.to_string()
     })
+}
+/// Windows lets a running program be renamed, but not overwritten.
+fn swap_exe(exe: &Path, replacement: &Path, backup: &Path) -> std::io::Result<()> {
+    std::fs::rename(exe, backup)?;
+    std::fs::rename(replacement, exe).inspect_err(|_| drop(std::fs::rename(backup, exe)))
 }
 /// Right after an update the program before it still watches over this one, and Windows keeps the file of whatever is running.
 fn make_room(old: &Path, time: Duration) {
@@ -211,6 +213,7 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
     let Some(exe) = handover_target(&me) else { return };
     if !guard::ended(pid, Duration::from_secs(20)) {
         smooth_platform::wins::end(pid);
+        guard::ended(pid, Duration::from_secs(5));
     }
     let start = || Command::new(&exe).args(args).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
     let ok = start().is_ok_and(|mut p| match wait(&mut p, Duration::from_secs(20)) {
@@ -219,6 +222,7 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
         None if win::there() => true,
         None => {
             let _ = p.kill();
+            let _ = p.wait();
             false
         }
     });
@@ -227,7 +231,7 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
     }
     // Its guard may still be busy with the taskbar, so the file can be renamed but not deleted.
     let _ = std::fs::remove_file(new(&exe));
-    if std::fs::rename(&exe, new(&exe)).and_then(|_| std::fs::rename(&me, &exe)).is_ok() {
+    if swap_exe(&exe, &me, &new(&exe)).is_ok() {
         let mut m: Memory = store::load(&memory_file());
         m.failed = version.into();
         let _ = store::save(&memory_file(), &m);
@@ -338,6 +342,22 @@ mod tests {
         assert_eq!(handover_target(&old(exe)).as_deref(), cfg!(feature = "fork-updates").then_some(exe));
         assert_eq!(handover_target(exe), None);
     }
+    #[test]
+    fn a_failed_handover_keeps_the_program_at_its_original_path() {
+        let dir = std::env::temp_dir().join(format!("smooth-handover-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("smooth.exe");
+        std::fs::write(&exe, "current").unwrap();
+        assert!(swap_exe(&exe, &old(&exe), &new(&exe)).is_err());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "current");
+        assert!(!new(&exe).exists());
+        std::fs::write(old(&exe), "previous").unwrap();
+        swap_exe(&exe, &old(&exe), &new(&exe)).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "previous");
+        assert_eq!(std::fs::read_to_string(new(&exe)).unwrap(), "current");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Two updates in a row: the second one waits for the watch of the first to end.
     #[test]
     fn waits_for_a_file_in_use() {

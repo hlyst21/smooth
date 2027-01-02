@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Обновлена основа форка до Smooth 0.7.2. Исправлены переключение окон, возврат панели после блокировки и показ рабочего стола поверх полноэкранного приложения. Сохранены настройки подложки и анимации возврата.
+- В трее можно закрепить несколько значков одного приложения. Исправлены повторное открытие «Пуска» и пропадание значков при перерегистрации.
+- Плеер учитывает начало шкалы при отображении времени и перемотке. Громкость приложений из Microsoft Store и приложений на других аудиовыходах можно менять из Smooth.
+- В Win+V при поиске и фильтрации кнопка удаления очищает только показанные незакреплённые записи. Если не удалось сохранить копию повреждённого файла настроек, Smooth не перезаписывает оригинал.
+- Уточнены русские подписи и распознавание времени в событиях, например «Кино завтра вечером в 7:30». В публичной сборке улучшен откат при сбое обновления.
 - В Chrome бар и карточка плеера переключаются с YouTube на другую вкладку при подтверждённом запуске воспроизведения. Если поставить ролик на паузу, уже играющая фоновая вкладка не перехватывает карточку. При возврате с Twitch на распознанный ролик YouTube видна обложка ролика или значок браузера, пока обложка недоступна.
 
 ## 0.7.1-fork.1 (30.12.2026)
@@ -40,6 +45,55 @@
 - Медиаплеер отслеживает активный источник. Из карточки можно перейти к окну или вкладке с воспроизведением.
 - Дополнены переводы интерфейса.
 - Сборка из GitHub Releases предлагает обновления из этого форка. Для установки нужно подтверждение.
+
+## 0.7.2
+
+Only repairs this time, more than 160 of them, and most were sent in by you.
+
+### Windows and the bar
+
+- A window you choose on the bar or in Alt+Tab comes to the front for certain. Sometimes only its button lit up, and it stayed behind
+  the others.
+- The bar stays on the desktop when a full-screen window is open behind it, and comes back to its place after the PC was locked.
+- Windows and icons that were missing on the bar are found: windows without a title, windows that appear late, and apps that get
+  their name a moment after they start.
+- Maximized windows with a title bar of their own keep their distance to the bar, and no gap is left at the edge.
+- Clicking an app goes through all of its windows. It could get stuck at the one in use, so that a minimized one never came back.
+- "End task" ends only the program whose icon was clicked.
+- An idle bar is idle on Windows 10 too. Some animations never came to rest there and kept the processor busy.
+- Smooth waits for the graphics when Windows starts, and recovers when the graphics card is reset, where it used to close or stay empty.
+- It no longer stands still while Explorer is busy.
+
+### Start, search and keys
+
+- Start opens over a game and no longer opens twice or shuts at once when another program replays the Windows key.
+- Programs started from Smooth run without the rights of an administrator when Smooth has them, and see variables you changed in
+  Windows since.
+- The calculator keeps small differences between large numbers, and no longer takes a subtraction for a date.
+- Timers and appointments are understood in more ways of saying the time, in German, Croatian, Spanish, Catalan, Portuguese, Arabic,
+  Thai, Bengali, Hindi and Chinese.
+- Search works while Chinese, Japanese or Korean is being typed.
+
+### Sound, screen and devices
+
+- The volume of Store apps, and of apps that play on another output, can be changed.
+- Brightness works on laptops whose panel calls itself external, and shows only what the monitor really took.
+- VPNs from the phone book of Windows are listed, Wi-Fi shows its name next to a VPN, and the airplane mode switch is the one of Windows.
+- A headset appears once, with the battery of the weaker earbud.
+
+### Pill, clipboard and notification area
+
+- Reminders of appointments come on time.
+- Notifications stay while the pointer is on them, and the icons of their apps are found more often.
+- A private key next to a certificate, and an address with a password in it, are not kept in the clipboard list.
+- Damaged settings are kept when a backup of them cannot be made.
+- Searching the clipboard takes a third of the time.
+- Icons in the notification area no longer vanish when a program replaces them, and several of one program can be pinned.
+
+### Updates and languages
+
+- If handing over to a new version fails, the old one is put back.
+- Better wording in Arabic, Portuguese, Russian and Vietnamese.
 
 ## 0.7.1
 

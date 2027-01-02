@@ -370,34 +370,54 @@ fn update_song(song: &mut (String, String, Option<Arc<Pixels>>), title: String, 
     }
 }
 
-fn read(s: &Session, revision: u64, song: &(String, String, Option<Arc<Pixels>>), sources: usize) -> Result<Track> {
+/// The card and browser report seconds from the start, Windows uses absolute timeline ticks.
+#[derive(Clone, Copy)]
+struct Timeline {
+    start: f64,
+}
+
+impl Timeline {
+    fn new(ticks: i64) -> Self {
+        Self { start: ticks.max(0) as f64 / TICKS }
+    }
+    fn seconds(self, ticks: i64, age: f64) -> f64 {
+        (ticks as f64 / TICKS - self.start + age).max(0.0)
+    }
+    fn ticks(self, seconds: f64) -> i64 {
+        ((seconds + self.start) * TICKS) as i64
+    }
+}
+
+fn read(s: &Session, revision: u64, song: &(String, String, Option<Arc<Pixels>>), sources: usize) -> Result<(Track, Timeline)> {
     let i = s.GetPlaybackInfo()?;
     let c = i.Controls()?;
     let t = s.GetTimelineProperties()?;
     let playing = i.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-    let end = t.EndTime()?.Duration as f64 / TICKS - t.StartTime()?.Duration as f64 / TICKS;
+    let timeline = Timeline::new(t.StartTime()?.Duration);
+    let duration = timeline.seconds(t.EndTime()?.Duration, 0.0);
     // The position is as old as its timestamp says.
     let stamp = t.LastUpdatedTime()?.UniversalTime as f64 / TICKS - 11_644_473_600.0;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let age = if playing && stamp > 1e9 { (now - stamp).clamp(0.0, 6.0 * 3600.0) } else { 0.0 };
-    Ok(Track {
+    let track = Track {
         revision,
         app: s.SourceAppUserModelId()?.to_string(),
         title: song.0.clone(),
         artist: song.1.clone(),
         cover: song.2.clone(),
         playing,
-        position: (t.Position()?.Duration as f64 / TICKS + age).max(0.0),
-        duration: end.max(0.0),
+        position: timeline.seconds(t.Position()?.Duration, age),
+        duration,
         at: Instant::now(),
         can_next: c.IsNextEnabled()?,
         can_prev: c.IsPreviousEnabled()?,
         can_toggle: c.IsPlayPauseToggleEnabled()? || if playing { c.IsPauseEnabled()? } else { c.IsPlayEnabled()? },
         source: None,
-        can_seek: c.IsPlaybackPositionEnabled()? && end > 0.0,
+        can_seek: c.IsPlaybackPositionEnabled()? && duration > 0.0,
         sources,
         browser_window: None,
-    })
+    };
+    Ok((track, timeline))
 }
 
 // GetCurrentSession can return a different WinRT wrapper from GetSessions.
@@ -651,7 +671,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     .iter()
                     .filter(|p| p.app.eq_ignore_ascii_case("Chrome"))
                     .filter_map(|p| {
-                        let mut track = read(&p.session, 0, &Default::default(), all.len()).ok()?;
+                        let (mut track, _) = read(&p.session, 0, &Default::default(), all.len()).ok()?;
                         if watch.as_ref().is_some_and(|w| w.session == p.session) {
                             track.title.clone_from(&song.0);
                         }
@@ -768,7 +788,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     }
                 }
             }
-            let mut now = watch.as_ref().and_then(|w| read(&w.session, revision, &song, players.len().max(1)).ok());
+            let (mut now, timeline) = watch.as_ref().and_then(|w| read(&w.session, revision, &song, players.len().max(1)).ok()).unzip();
             if let Some(t) = &mut now {
                 t.source = players.iter().position(|p| Some(p.key) == picked);
             }
@@ -790,7 +810,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             }
             let now = now.filter(|t| !t.title.is_empty());
             // Keep a paused system card through a temporary metadata failure.
-            let fresh = now.is_some();
+            let timeline = timeline.filter(|_| now.is_some());
             let now = now.or_else(|| last.as_ref().filter(|t| t.sources != 0 && t.revision == revision && watch.is_some()).cloned());
             selection.checking_chrome = (checking || waiting_for_title) && binding.is_none();
             let priority =
@@ -800,7 +820,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             if let Some((t, old)) = now.as_ref().zip(last.as_ref()).filter(|(t, old)| old.revision == t.revision) {
                 if browser_command(t, action) {
                     let _ = browser_commands.send(action);
-                } else if let Some(p) = transport.filter(|_| fresh && t.sources != 0 && t.revision == revision && binding.is_none_or(|b| b.confirmed() && !checking)) {
+                } else if let Some((p, timeline)) = transport.zip(timeline).filter(|_| t.sources != 0 && t.revision == revision && binding.is_none_or(|b| b.confirmed() && !checking)) {
                     if let Cmd::BrowserSelect { revision: id, window, deadline } = action {
                         if let Some(token) = bound.filter(|_| id == revision && t.browser_window == Some(window)) {
                             chrome.select(token, window, deadline);
@@ -812,7 +832,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                         let _ = p.press(button, binding.map(|b| b.playing()));
                     }
                     if let Some(position) = seek_target(action, revision, verified && t.can_seek) {
-                        let moved = answer(p.session.TryChangePlaybackPositionAsync((position * TICKS) as i64)).unwrap_or(false);
+                        let moved = answer(p.session.TryChangePlaybackPositionAsync(timeline.ticks(position))).unwrap_or(false);
                         if !moved {
                             last = None;
                         }
@@ -1187,6 +1207,21 @@ pub(crate) mod tests {
         assert_eq!(selected.displayed(Some(chrome.clone()), &Some(paused.clone()), None, &[]), Some(paused.clone()));
         assert_eq!(selected.displayed(Some(chrome.clone()), &Some(paused), Some(Choice::System(1)), &[]), Some(chrome.clone()));
         assert_eq!(selected.displayed(Some(chrome.clone()), &None, None, &[]), Some(chrome));
+    }
+
+    #[test]
+    fn the_offset_belongs_to_the_current_timeline() {
+        let first = Timeline::new(300_000_000);
+        assert_eq!(first.seconds(1_500_000_000, 0.0), 120.0);
+        assert_eq!(first.seconds(450_000_000, 0.0), 15.0);
+        assert_eq!(first.seconds(450_000_000, 1.5), 16.5);
+        assert_eq!(first.seconds(200_000_000, 0.0), 0.0);
+        assert_eq!(first.ticks(20.0), 500_000_000);
+        for start in [0, -100_000_000] {
+            let next = Timeline::new(start);
+            assert_eq!(next.seconds(450_000_000, 0.0), 45.0);
+            assert_eq!(next.ticks(20.0), 200_000_000);
+        }
     }
 
     #[test]
