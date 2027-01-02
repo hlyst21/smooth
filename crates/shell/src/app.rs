@@ -15,7 +15,8 @@ use smooth_core::agents::{Agent, Maker, Phase};
 use smooth_core::blink::{Blinks, REST};
 use smooth_core::color::Color;
 use smooth_core::config::{
-    Agents, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn, Theme, Tile,
+    Agents, AppsAs, AppsOn, Backing, Config, ConfigFile, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn,
+    Theme, Tile,
 };
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::{comma, pair, tr};
@@ -463,6 +464,7 @@ pub struct App {
     apps_again: Vec<u64>,
     /// When the settings file was written that we know.
     config_at: Option<SystemTime>,
+    config_file: ConfigFile,
     devices: Devices,
     /// About updates, from one run to the next.
     memory: Memory,
@@ -517,7 +519,7 @@ impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
         let config_at = written(&file(CONFIG));
-        let cfg = Config::load(&file(CONFIG));
+        let (cfg, config_file) = ConfigFile::load(&file(CONFIG));
         let look = util::system_look();
         win::register()?;
         let host = win::host()?;
@@ -652,6 +654,7 @@ impl App {
             apps_at: None,
             apps_again: vec![],
             config_at,
+            config_file,
             devices: Devices { watched: false, fresh: false, next: Instant::now() },
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
@@ -3955,7 +3958,7 @@ impl App {
         let Ok(bytes) = std::fs::read(&path) else { return self.after(Tick::Reread, 1000) };
         self.config_at = at;
         // In whatever way it was saved: the `>` of PowerShell writes what Notepad calls Unicode. What is no text changes nothing.
-        if let Some(c) = smooth_core::store::text(&bytes).and_then(|t| Config::changed(&t)) {
+        if let Some(c) = self.config_file.reread(&bytes) {
             self.set(|now| *now = c);
             self.unsaved.config = false;
         }
@@ -3966,7 +3969,9 @@ impl App {
         let (st, to) = (&self.st, &self.writer);
         let mut ok = true;
         if u.config {
-            ok &= st.cfg.text().and_then(|t| to.write(file(CONFIG), t.into_bytes(), Ok)).is_ok();
+            let link = self.link.clone();
+            self.config_at = None;
+            ok &= self.config_file.save(to, file(CONFIG), &st.cfg, move || link.send(Msg::DataChanged)).is_ok();
         }
         if u.todos {
             ok &= to.save(file(TODOS), &st.todos).is_ok();

@@ -768,13 +768,12 @@ fn pick_core(frame: &Core<'_>, candidates: &[Core<'_>]) -> Option<isize> {
     if frame.aumid.is_empty() {
         return None;
     }
-    let same: Vec<_> = candidates.iter().filter(|c| c.aumid.eq_ignore_ascii_case(frame.aumid)).collect();
-    let pool: Vec<_> = if frame.glom != 0 && same.iter().any(|c| c.glom != 0) { same.into_iter().filter(|c| c.glom == frame.glom).collect() } else { same };
-    if pool.len() == 1 {
-        return Some(pool[0].hwnd);
-    }
-    let by_title: Vec<_> = pool.into_iter().filter(|c| !frame.title.is_empty() && c.title == frame.title).collect();
-    (by_title.len() == 1).then(|| by_title[0].hwnd)
+    let same = candidates.iter().filter(|c| c.aumid.eq_ignore_ascii_case(frame.aumid));
+    // The selected document may be absent even when its app has only one detached window.
+    let by_group = frame.glom != 0 && same.clone().any(|c| c.glom != 0);
+    let mut matches = same.filter(|c| if by_group { c.glom == frame.glom } else { !frame.title.is_empty() && c.title == frame.title });
+    let only = matches.next()?;
+    matches.next().is_none().then_some(only.hwnd)
 }
 
 /// While a Store app is out of sight, Windows detaches its `CoreWindow` and the empty frame can ignore `SC_CLOSE`.
@@ -1768,8 +1767,26 @@ mod tests {
         let doc1 = Core { hwnd: 41, aumid: "App!Id", glom: 0, title: "One" };
         let doc2 = Core { hwnd: 42, aumid: "App!Id", glom: 0, title: "Two" };
         let dup = Core { hwnd: 43, aumid: "App!Id", glom: 0, title: "One" };
+        assert_eq!(pick_core(&doc1, &[doc2]), None);
+        assert_eq!(pick_core(&Core { title: "", ..doc1 }, &[Core { title: "", ..doc2 }]), None);
+        assert_eq!(pick_core(&Core { glom: 1, ..doc1 }, &[Core { glom: 2, ..dup }]), None);
+        assert_eq!(pick_core(&Core { glom: 1, ..doc1 }, &[dup]), Some(43));
+        assert_eq!(pick_core(&Core { glom: 1, ..doc1 }, &[Core { glom: 1, ..dup }, Core { glom: 1, ..doc2 }]), None);
         assert_eq!(pick_core(&Core { hwnd: 0, aumid: "App!Id", glom: 0, title: "Two" }, &[doc1, doc2]), Some(42));
         assert_eq!(pick_core(&Core { hwnd: 0, aumid: "App!Id", glom: 0, title: "One" }, &[doc1, dup]), None);
         assert_eq!(pick_core(&Core { hwnd: 0, aumid: "", glom: 1, title: "Microsoft Store" }, &[store]), None);
+    }
+
+    #[test]
+    fn close_posts_the_standard_command_without_a_detached_core() {
+        unsafe {
+            let frame = CreateWindowExW(Default::default(), w!("STATIC"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+            close(id(frame));
+            let mut msg = MSG::default();
+            let posted = PeekMessageW(&mut msg, Some(frame), WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE).as_bool();
+            DestroyWindow(frame).unwrap();
+            assert!(posted);
+            assert_eq!(msg.wParam.0, SC_CLOSE as usize);
+        }
     }
 }

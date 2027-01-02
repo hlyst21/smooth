@@ -149,6 +149,12 @@ impl Video {
             && (self.position - t.now()).abs() < if t.playing { 2.5 } else { 1. }
     }
 
+    fn can_rebind(&self, track: &Track, competing: bool) -> bool {
+        // matches() allows a paused page during a preview. After a handoff
+        // the same observation can instead belong to the background player.
+        track.playing && self.playing && (!competing || (!track.title.is_empty() && self.title == track.title))
+    }
+
     fn reconcile(&mut self, track: &Track, previous: Option<&Video>) {
         if (track.duration - self.duration).abs() < 1.1 {
             self.duration = track.duration;
@@ -184,8 +190,20 @@ fn preview_playing(ui: &IUIAutomation, document: &IUIAutomationElement) -> Optio
 
 // A tab that kept playing while YouTube paused is not a new start.
 // Compare tab identities, since Chromium changes the accessible labels.
-fn new_audio<T>(before: &[T], now: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
-    only(now.iter().filter(|tab| !before.iter().any(|old| same(old, tab)))).is_some()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioChange {
+    Stable,
+    Started,
+    Ambiguous,
+}
+
+fn new_audio<T>(before: &[T], now: &[T], same: impl Fn(&T, &T) -> bool) -> AudioChange {
+    let mut added = now.iter().filter(|tab| !before.iter().any(|old| same(old, tab)));
+    match (added.next(), added.next()) {
+        (None, _) => AudioChange::Stable,
+        (Some(_), None) => AudioChange::Started,
+        _ => AudioChange::Ambiguous,
+    }
 }
 
 fn competing_tabs(ui: &IUIAutomation, windows: &[isize], main: &Tab) -> Option<Vec<Tab>> {
@@ -204,10 +222,6 @@ fn active_preview(video: &Video, track: &Track, read: impl FnOnce() -> Option<bo
     track.playing && (!video.playing || conflicts(video, track)) && read() == Some(true)
 }
 
-fn check_other_tabs(video: &Video, track: &Track, preview: bool) -> bool {
-    track.playing && conflicts(video, track) && !preview
-}
-
 fn unclaimed_page<'a>(videos: impl Iterator<Item = &'a Video>, owners: &[Option<u64>], sources: &Sources, track: &Track) -> Option<usize> {
     let (index, video) = only(videos.enumerate().filter(|(_, v)| v.matches(track)))?;
     if owners.get(index)?.is_some() || sources.iter().filter(|(_, t)| video.matches(t)).count() != 1 {
@@ -224,11 +238,28 @@ pub(crate) struct Binding {
     video: Video,
     pub(crate) preview: bool,
     uncertain: bool,
+    ambiguous_audio: bool,
 }
 
 impl Binding {
+    fn check_audio(&mut self, page: Option<&Video>, track: &Track, can_switch: bool, preview: impl FnOnce() -> Option<bool>) -> bool {
+        let sample = page.unwrap_or(&self.video);
+        // Several sessions prevent attributing new audio, not observing this page.
+        self.preview = active_preview(sample, track, preview);
+        can_switch && track.playing && !self.preview
+    }
+
+    fn audio_changed(&mut self, page: Option<&Video>, track: &Track, change: AudioChange, competing: bool) -> bool {
+        let sample = page.unwrap_or(&self.video);
+        let different = !sample.playing || conflicts(sample, track) || (!track.title.is_empty() && sample.title != track.title);
+        // A stale title alone is harmless. A new audible tab with the same
+        // clock and no distinguishing metadata makes the target uncertain.
+        self.ambiguous_audio = competing && (change != AudioChange::Stable || self.ambiguous_audio);
+        change == AudioChange::Started && different
+    }
+
     pub(crate) fn confirmed(&self) -> bool {
-        !self.uncertain && !self.preview
+        !self.uncertain && !self.preview && !self.ambiguous_audio
     }
 
     pub(crate) fn playing(&self) -> bool {
@@ -267,26 +298,35 @@ fn same_tab(ui: &IUIAutomation, a: &Tab, b: &Tab) -> bool {
 }
 
 impl Saved {
-    fn handoff(&mut self, ui: &IUIAutomation, windows: &[isize], track: &Track, page: Option<&Page>) -> bool {
+    fn handoff(&mut self, ui: &IUIAutomation, windows: &[isize], track: &Track, page: Option<&Page>, can_switch: bool) -> bool {
         // Recheck just the previously audible tabs between changes of source.
         if let Some(others) = &mut self.other_audio {
             others.retain(|tab| unsafe { tab.element.CurrentName() }.map_or(true, |name| audible_title(&normalize(&name.to_string())).is_some()));
         }
         let main = page.unwrap_or(&self.page);
-        let sample = page.map_or(&self.binding.video, |p| &p.video);
-        self.binding.preview = active_preview(sample, track, || preview_playing(ui, &main.document));
-        if !check_other_tabs(sample, track, self.binding.preview) {
+        if !self.binding.check_audio(page.map(|p| &p.video), track, can_switch, || preview_playing(ui, &main.document)) {
             if self.other_audio.is_none() {
                 self.other_audio = competing_tabs(ui, windows, &main.tab);
             }
+            if self.other_audio.as_ref().is_some_and(Vec::is_empty) {
+                self.binding.ambiguous_audio = false;
+            }
             return false;
         }
-        let Some(now) = competing_tabs(ui, windows, &main.tab) else { return false };
+        let Some(now) = competing_tabs(ui, windows, &main.tab) else {
+            self.binding.ambiguous_audio = true;
+            return false;
+        };
         // Remember ambiguous observations too. If two tabs start together,
         // one of them going silent later must not look like a start.
-        let started = self.other_audio.as_ref().is_some_and(|before| new_audio(before, &now, |a, b| same_tab(ui, a, b)));
-        self.other_audio = Some(now);
-        started
+        let change = self.other_audio.as_ref().map_or(AudioChange::Ambiguous, |before| new_audio(before, &now, |a, b| same_tab(ui, a, b)));
+        let handoff = self.binding.audio_changed(page.map(|p| &p.video), track, change, !now.is_empty());
+        // The audio indicator can precede the SMTC title. Keep the old baseline
+        // until that single new tab is identified, goes silent or becomes ambiguous.
+        if change != AudioChange::Started {
+            self.other_audio = Some(now);
+        }
+        handoff
     }
 
     fn current_url(&self) -> Option<String> {
@@ -325,11 +365,11 @@ impl Binding {
     fn visible(key: u64, token: u64, window: isize, mut video: Video, track: &Track, previous: Option<&Video>) -> Self {
         // The visible main player still supplies its own clock and play state
         // while SMTC points at a preview or an ambiguous second player.
-        let uncertain = conflicts(&video, track);
+        let uncertain = video.playing != track.playing || conflicts(&video, track);
         if !uncertain {
             video.reconcile(track, previous);
         }
-        Self { key, token, window, video, uncertain, preview: false }
+        Self { key, token, window, video, uncertain, preview: false, ambiguous_audio: false }
     }
 
     fn background(&mut self, track: &Track, url: Option<&str>, hidden: bool, main_playing: bool) -> bool {
@@ -354,6 +394,8 @@ impl Binding {
             v.position = track.position;
             v.at = track.at;
         }
+        // A paused page and a different playing tab can have identical clocks.
+        self.uncertain |= v.playing != track.playing;
         true
     }
 }
@@ -363,10 +405,13 @@ struct History {
     token: u64,
     // Keep the last transition across coalesced scans until the consumer sees it.
     start: Option<(u64, u64)>,
+    // Another session can start before the released page is seen again.
+    released: Vec<u64>,
     sources: Sources,
 }
 
 fn scan(ui: &IUIAutomation, windows: &wins::Lister, sources: &Sources, mut previous: Vec<Saved>, history: &mut History, refresh: bool) -> Vec<Saved> {
+    history.released.retain(|key| sources.iter().any(|(k, _)| k == key));
     if sources.is_empty() {
         return vec![];
     }
@@ -390,9 +435,10 @@ fn scan(ui: &IUIAutomation, windows: &wins::Lister, sources: &Sources, mut previ
         let mut old = previous.iter().position(|s| s.binding.key == *key).map(|i| previous.swap_remove(i));
         // Require a unique pairing in both directions. Two sessions can share an app or even a video.
         let known = pages.iter().zip(&owners).find(|(_, owner)| **owner == Some(*key)).map(|(p, _)| p);
-        if (!track.playing || playing == Some(*key)) && old.as_mut().is_some_and(|s| s.handoff(ui, &handles, track, known)) {
+        if old.as_mut().is_some_and(|s| s.handoff(ui, &handles, track, known, playing == Some(*key))) {
             history.token += 1;
             history.start = Some((*key, history.token));
+            history.released.push(*key);
             continue;
         }
         let hidden = old.as_ref().and_then(|s| {
@@ -441,17 +487,27 @@ fn scan(ui: &IUIAutomation, windows: &wins::Lister, sources: &Sources, mut previ
             video.cover = last.binding.video.cover.clone();
             (last.binding.token, last.other_audio.take())
         } else {
+            let others = competing_tabs(ui, &handles, &p.tab);
+            // Do not reclaim a visible page after a handoff just because its
+            // clock still matches the new background player.
+            if let Some(i) = history.released.iter().position(|k| k == key) {
+                if !video.can_rebind(track, others.as_ref().is_none_or(|tabs| !tabs.is_empty())) {
+                    continue;
+                }
+                history.released.swap_remove(i);
+            }
             history.token += 1;
             if video.playing && (old.is_some() || history.sources.iter().any(|(k, t)| k == key && t.playing && (t.duration - video.duration).abs() >= 1.1)) {
                 history.start = Some((*key, history.token));
             }
-            (history.token, competing_tabs(ui, &handles, &p.tab))
+            (history.token, others)
         };
         if video.cover.is_none() && (refresh || old.as_ref().is_none_or(|s| s.binding.token != identity)) {
             video.cover = thumbnail::chrome(&video.id).map(Arc::new);
         }
         let previous = old.as_ref().map(|s| &s.binding).filter(|b| b.token == identity);
         let mut binding = Binding::visible(*key, identity, p.tab.window, video, track, previous.map(|b| &b.video));
+        binding.ambiguous_audio = previous.is_some_and(|b| b.ambiguous_audio);
         binding.preview = previous.map_or_else(|| active_preview(&binding.video, track, || preview_playing(ui, &p.document)), |b| b.preview);
         out.push(Saved { page: p.clone(), binding, other_audio });
     }
@@ -459,6 +515,7 @@ fn scan(ui: &IUIAutomation, windows: &wins::Lister, sources: &Sources, mut previ
 }
 
 type Sources = Vec<(u64, Track)>;
+type ScanResult = (u64, Vec<Binding>, Option<(u64, u64)>);
 
 enum Request {
     Scan(u64, Sources, bool),
@@ -467,7 +524,7 @@ enum Request {
 
 pub(crate) struct Chrome {
     tx: Sender<Request>,
-    rx: Receiver<(u64, Vec<Binding>, Option<(u64, u64)>)>,
+    rx: Receiver<ScanResult>,
     last_start: Option<(u64, u64)>,
     generation: u64,
     bindings: Vec<Binding>,
@@ -549,8 +606,9 @@ impl Chrome {
                     started = start.map(|(key, _)| key);
                 }
                 self.bindings = bindings;
-                self.pending = None;
-                accepted = true;
+                // A busy media thread can dequeue the reply before processing
+                // the timeout. Late metadata is useful, but grants no commands.
+                accepted = self.pending.take().is_some_and(|until| Instant::now() < until);
             }
         }
         if self.pending.is_some_and(|t| t <= Instant::now()) {
@@ -568,6 +626,7 @@ pub(crate) fn fixture(track: &Track) -> Binding {
         window: 123,
         preview: false,
         uncertain: false,
+        ambiguous_audio: false,
         video: Video {
             id: "abc_123-xyz".into(),
             title: track.title.clone(),
@@ -589,13 +648,13 @@ mod tests {
         let main = crate::media::tests::paused_track();
         let mut binding = fixture(&main);
         let mut reported = Track { title: "Recommendation".into(), duration: 300., ..main.clone() };
-        assert!(!check_other_tabs(&binding.video, &reported, false));
+        assert!(!binding.check_audio(None, &reported, true, || Some(false)));
         reported.playing = true;
-        assert!(!check_other_tabs(&binding.video, &reported, true));
+        assert!(!binding.check_audio(None, &reported, true, || Some(true)));
         // No preview element does not establish a start on its own.
-        assert!(check_other_tabs(&binding.video, &reported, false));
-        assert!(!new_audio(&[7], &[7], i32::eq));
-        assert!(new_audio(&[], &[7], i32::eq));
+        assert!(binding.check_audio(None, &reported, true, || Some(false)));
+        assert_eq!(new_audio(&[7], &[7], i32::eq), AudioChange::Stable);
+        assert_eq!(new_audio(&[], &[7], i32::eq), AudioChange::Started);
         for playing in [false, true] {
             let sample = Video { playing, ..fixture(&main).video };
             binding = Binding::visible(1, 2, 123, sample, &reported, Some(&binding.video));
@@ -612,10 +671,82 @@ mod tests {
     }
 
     #[test]
+    fn two_playing_tabs_at_the_same_position_require_an_audio_check() {
+        let main = Track { playing: true, sources: 1, ..crate::media::tests::paused_track() };
+        let other = Track { title: "Other".into(), ..main.clone() };
+        let mut b = fixture(&main);
+        let page = b.video.clone();
+        for sample in [Some(&page), None] {
+            assert!(b.check_audio(sample, &other, true, || Some(false)));
+            assert!(!b.audio_changed(sample, &other, new_audio(&[7], &[7], i32::eq), true));
+            assert!(b.confirmed(), "an old tab and a delayed title are not a new start");
+            assert!(b.audio_changed(sample, &other, new_audio(&[7], &[7, 8], i32::eq), true));
+            let mut shown = other.clone();
+            b.apply(&mut shown);
+            assert!(!shown.can_seek && !shown.can_toggle);
+            assert!(!b.audio_changed(sample, &main, AudioChange::Stable, false));
+        }
+        assert!(!b.audio_changed(None, &main, AudioChange::Started, true));
+        assert!(!b.confirmed(), "identical title and clocks do not identify the player");
+        assert!(!b.audio_changed(None, &other, AudioChange::Ambiguous, true));
+        assert!(!b.audio_changed(None, &other, AudioChange::Stable, true));
+        assert!(!b.confirmed(), "two new tabs are still ambiguous on the next scan");
+        assert!(!b.audio_changed(None, &main, AudioChange::Stable, false));
+        assert!(b.confirmed());
+    }
+
+    #[test]
+    fn the_next_scan_does_not_reclaim_a_paused_or_playing_page_after_handoff() {
+        let other = Track { title: "Background".into(), playing: true, ..crate::media::tests::paused_track() };
+        let sources = vec![(1, other.clone())];
+        for playing in [false, true] {
+            let page = fixture(&Track { playing, ..crate::media::tests::paused_track() }).video;
+            assert_eq!(unclaimed_page([&page].into_iter(), &[None], &sources, &other), Some(0));
+            assert!(!page.can_rebind(&other, true));
+            assert_eq!(page.can_rebind(&other, false), playing);
+            let paused = Track { playing: false, ..other.clone() };
+            assert!(!page.can_rebind(&paused, false));
+            assert!(!page.can_rebind(&paused, true));
+            let resumed = Track { title: page.title.clone(), ..other.clone() };
+            assert_eq!(page.can_rebind(&resumed, true), playing);
+        }
+    }
+
+    #[test]
+    fn same_clock_does_not_confirm_another_tab() {
+        let main = crate::media::tests::paused_track();
+        let other = Track { playing: true, title: "Other".into(), ..main.clone() };
+        let mut b = Binding::visible(1, 2, 123, fixture(&main).video, &other, None);
+        let mut shown = other.clone();
+        b.apply(&mut shown);
+        assert!(!shown.can_seek && !shown.can_toggle);
+        assert!(b.check_audio(None, &other, true, || Some(false)));
+        let url = Some("https://www.youtube.com/watch?v=abc_123-xyz");
+        assert!(b.background(&other, url, true, false));
+        assert!(!b.confirmed());
+        assert!(b.background(&other, url, true, true));
+        assert!(b.confirmed(), "the main player resumed before Windows updated the title");
+    }
+
+    #[test]
+    fn a_second_session_does_not_keep_a_finished_preview_alive() {
+        let main = crate::media::tests::paused_track();
+        let reported = Track { playing: true, title: "Recommendation".into(), ..main.clone() };
+        let mut b = fixture(&main);
+        assert!(!b.check_audio(None, &reported, true, || Some(true)));
+        assert!(!b.confirmed());
+        let resumed = Track { playing: true, ..main };
+        let current = fixture(&resumed).video;
+        assert!(!b.check_audio(Some(&current), &reported, false, || None));
+        assert!(!b.preview);
+        assert!(Binding::visible(1, 2, 123, current, &reported, None).confirmed());
+    }
+
+    #[test]
     fn ambiguous_audio_with_equal_duration_does_not_confirm_commands() {
         let main = crate::media::tests::paused_track();
         let mut other = Track { title: "Other".into(), playing: true, position: main.position + 10., ..main.clone() };
-        assert!(!new_audio(&[], &[7, 8], i32::eq));
+        assert_eq!(new_audio(&[], &[7, 8], i32::eq), AudioChange::Ambiguous);
         for title in [&main.title, &String::new()] {
             let stale = Track { title: title.clone(), ..other.clone() };
             assert!(!Binding::visible(1, 2, 123, fixture(&main).video, &stale, None).confirmed());
@@ -637,10 +768,10 @@ mod tests {
         assert!(audible_title(&twitch).is_some());
         assert!(audible_title("ordinary page - audio playing").is_some());
         assert!(audible_title("ordinary page").is_none());
-        assert!(new_audio(&[], &[42], i32::eq));
-        assert!(!new_audio(&[42, 43], &[42], i32::eq));
-        assert!(!new_audio(&[], &[42, 43], i32::eq));
-        assert!(!new_audio(&[42], &[42], i32::eq));
+        assert_eq!(new_audio(&[], &[42], i32::eq), AudioChange::Started);
+        assert_eq!(new_audio(&[42, 43], &[42], i32::eq), AudioChange::Stable);
+        assert_eq!(new_audio(&[], &[42, 43], i32::eq), AudioChange::Ambiguous);
+        assert_eq!(new_audio(&[42], &[42], i32::eq), AudioChange::Stable);
         for duration in [0., 14350., 14360.] {
             let stream = Track { title: "Other".into(), duration, playing: true, ..main.clone() };
             assert!(conflicts(&video, &stream));
@@ -684,6 +815,7 @@ mod tests {
         let mut history = History { token: 2, ..Default::default() };
         assert!(scan(&ui, &windows, &vec![(1, stream)], vec![saved], &mut history, false).is_empty());
         assert_eq!(history.start, Some((1, 3)));
+        assert_eq!(history.released, [1]);
         Ok(())
     }
 
@@ -824,6 +956,27 @@ mod tests {
         assert!(!b.confirmed());
         assert!(b.background(&track, Some("https://www.youtube.com/watch?v=abc_123-xyz"), true, false));
         assert!(b.confirmed());
+    }
+
+    #[test]
+    fn an_expired_scan_can_update_the_card_but_cannot_release_commands() {
+        let main = crate::media::tests::paused_track();
+        let (tx, _requests) = channel();
+        let (send, rx) = channel();
+        let mut c = Chrome { tx, rx, last_start: None, generation: 0, bindings: vec![], pending: None, next: None };
+        for timeout_first in [false, true] {
+            c.request(vec![(1, main.clone())], false);
+            c.pending = Some(Instant::now() - Duration::from_millis(1));
+            if timeout_first {
+                assert_eq!(c.receive(), (false, None));
+            }
+            let mut current = fixture(&main);
+            current.token = c.generation;
+            send.send((c.generation, vec![current], None)).unwrap();
+            assert_eq!(c.receive(), (false, None));
+            assert!(!c.waiting());
+            assert_eq!(c.get(1).unwrap().token, c.generation);
+        }
     }
 
     #[test]

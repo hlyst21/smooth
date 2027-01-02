@@ -166,7 +166,7 @@ impl Transport {
         })
     }
 
-    fn press(&self, button: Button, confirmed: Option<bool>) -> Result<()> {
+    fn press(&self, button: Button, confirmed: Option<bool>) -> Result<bool> {
         let s = &self.session;
         let info = s.GetPlaybackInfo()?;
         let c = info.Controls()?;
@@ -187,9 +187,9 @@ impl Transport {
             Button::Play | Button::Pause if playing == (button == Button::Pause) && c.IsPlayPauseToggleEnabled()? => {
                 s.TryTogglePlayPauseAsync()?;
             }
-            _ => {}
+            _ => return Ok(false),
         }
-        Ok(())
+        Ok(true)
     }
 }
 impl Drop for Transport {
@@ -588,6 +588,123 @@ fn transport_button(t: &Track, cmd: Cmd) -> Option<Button> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Control {
+    Press(Button),
+    Select(isize, Instant),
+    Seek(f64),
+}
+
+fn control(t: &Track, cmd: Cmd) -> Option<Control> {
+    match cmd {
+        Cmd::BrowserSelect { revision, window, deadline } if t.revision == revision && t.browser_window == Some(window) => Some(Control::Select(window, deadline)),
+        Cmd::Seek { .. } => seek_target(cmd, t.revision, t.can_seek).map(Control::Seek),
+        _ => transport_button(t, cmd).map(Control::Press),
+    }
+}
+
+// Remember what the user saw, not a blind toggle to apply to the next scan.
+#[derive(Default)]
+struct ChromeCommands {
+    waiting: Vec<(u64, Control, Instant)>,
+    previews: Vec<PreviewPress>,
+    refresh: bool,
+}
+
+// Window previews can address a player other than the one in the card.
+struct PreviewPress {
+    key: u64,
+    target: PreviewTarget,
+    button: Button,
+    until: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PreviewTarget {
+    Video(u64),
+    Song(u64),
+}
+
+fn preview_target(token: Option<u64>, track: Option<&Track>) -> Option<PreviewTarget> {
+    token.map(PreviewTarget::Video).or_else(|| track.map(|t| PreviewTarget::Song(t.revision)))
+}
+
+impl PreviewPress {
+    fn matches(&self, key: u64, target: Option<PreviewTarget>, now: Instant) -> bool {
+        self.key == key && Some(self.target) == target && now < self.until
+    }
+}
+
+impl ChromeCommands {
+    // The sample predates a successful press or seek. Wait for the next sample
+    // before reconciling the optimistic state, but undo a refusal immediately.
+    fn redraw(&mut self, sent: bool, checking: bool, reconcile: bool) -> bool {
+        if sent {
+            self.refresh = false;
+            return false;
+        }
+        self.refresh |= reconcile;
+        !checking && std::mem::take(&mut self.refresh)
+    }
+
+    fn defer(&mut self, track: &Track, cmd: Cmd, deadline: Instant) {
+        let Some(mut action) = control(track, cmd) else { return };
+        if matches!(action, Control::Seek(_)) {
+            self.waiting.retain(|(_, a, _)| !matches!(a, Control::Seek(_)));
+        }
+        if matches!(cmd, Cmd::Toggle(_)) {
+            // The shell shows the requested state immediately. A second click
+            // before the answer reverses that request.
+            if let Some(i) = self.waiting.iter().position(|(id, a, _)| *id == track.revision && matches!(a, Control::Press(Button::Play | Button::Pause))) {
+                action = if self.waiting.remove(i).1 == Control::Press(Button::Play) { Control::Press(Button::Pause) } else { Control::Press(Button::Play) };
+            }
+        }
+        self.waiting.push((track.revision, action, deadline));
+    }
+
+    fn finish(&mut self, target: Option<&Track>, confirmed: bool, verified: bool, clock: impl Fn() -> Instant) -> impl Iterator<Item = Control> {
+        let ready = confirmed && verified;
+        let revision = target.filter(|_| ready).map(|t| t.revision);
+        let seekable = target.is_some_and(|t| t.can_seek);
+        std::mem::take(&mut self.waiting).into_iter().filter_map(move |(id, action, until)| {
+            let now = clock();
+            let allowed = match action {
+                Control::Select(_, end) => now < end,
+                Control::Seek(_) => seekable,
+                Control::Press(_) => true,
+            };
+            (Some(id) == revision && now < until && allowed).then_some(action)
+        })
+    }
+
+    // A window preview and the card can address the same session in one poll.
+    fn finish_previews(&mut self, picked: Option<u64>, mut send: impl FnMut(&PreviewPress) -> bool) -> bool {
+        let mut skipped = Vec::new();
+        for press in self.previews.drain(..) {
+            if !skipped.contains(&press.key) && send(&press) && matches!(press.button, Button::Next | Button::Previous) {
+                skipped.push(press.key);
+            }
+        }
+        picked.is_some_and(|key| skipped.contains(&key))
+    }
+}
+
+// A seek may block. Pull each command just before dispatch so it gets a fresh
+// deadline check, and never use the old confirmation after changing tracks.
+fn dispatch(requests: impl Iterator<Item = Control>, mut send: impl FnMut(Control) -> bool) -> bool {
+    let mut changed = false;
+    for request in requests {
+        if send(request) {
+            match request {
+                Control::Press(Button::Previous | Button::Next) => break,
+                Control::Press(Button::Play | Button::Pause) | Control::Seek(_) => changed = true,
+                Control::Select(..) => (),
+            }
+        }
+    }
+    changed
+}
+
 fn active_players(players: &[Player], quiet: &[String]) -> Vec<u64> {
     players.iter().filter(|p| p.playing && !quiet.contains(&p.app)).map(|p| p.key).collect()
 }
@@ -612,7 +729,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         let mut bound = None;
         let mut youtube = None;
         let mut released = None;
-        let mut pending_seek = None;
+        let mut commands = ChromeCommands::default();
         let mut before_choice = Vec::new();
         let mut displayed_song = None;
         let mut browser: Option<Track> = None;
@@ -656,9 +773,6 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             }
             let choice = choice_for(cmd, transports.iter().map(|p| p.key), browser.as_ref());
             let verify_seek = bound.is_some() && matches!(cmd, Cmd::Seek { .. });
-            if verify_seek {
-                pending_seek = Some(cmd);
-            }
             if verify_seek
                 || news.sessions
                 || news.players
@@ -689,8 +803,16 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 }
             }
             if let Cmd::Preview(key, button) = cmd {
-                if let Some(p) = transports.iter().find(|p| p.key == key && preview_allowed(&p.app, chrome.waiting(), chrome.get(key).is_none_or(|b| b.confirmed()))) {
-                    let _ = p.press(button, chrome.get(p.key).map(|b| b.playing()));
+                if let Some(p) = transports.iter().find(|p| p.key == key) {
+                    let video = chrome.get(key);
+                    if preview_allowed(&p.app, chrome.waiting(), video.is_none_or(|b| b.confirmed())) {
+                        let _ = p.press(button, video.map(|b| b.playing()));
+                    } else if chrome.waiting() && video.is_none_or(|b| b.confirmed()) {
+                        let track = last.as_ref().filter(|t| t.sources != 0 && t.revision == revision && picked == Some(key) && bound.is_none());
+                        if let (Some(until), Some(target)) = (chrome.deadline(), preview_target(video.map(|b| b.token), track)) {
+                            commands.previews.push(PreviewPress { key, button, target, until });
+                        }
+                    }
                 } else if let Some(tab) = browser.as_ref().filter(|t| t.revision == key && t.can_toggle) {
                     if matches!((button, tab.playing), (Button::Pause, true) | (Button::Play, false)) {
                         let _ = browser_commands.send(Cmd::BrowserToggle { revision: key, playing: tab.playing });
@@ -740,7 +862,6 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     bound = None;
                     youtube = None;
                     released = None;
-                    pending_seek = None;
                     displayed_song = None;
                     revision += 1;
                     song = Default::default();
@@ -753,21 +874,13 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             let checking = chrome.waiting() && transport.is_some_and(|p| p.app.eq_ignore_ascii_case("Chrome"));
             if bound != binding.map(|b| b.token) {
                 revision += 1;
-                pending_seek = None;
                 released = youtube.take().filter(|_| binding.is_none() && transport.is_some_and(|p| Some(p.key) == handoff));
                 bound = binding.map(|b| b.token);
             }
-            let reconcile_seek = cmd == Cmd::Chrome && !checking && pending_seek.is_some();
-            let action = if verify_seek {
-                Cmd::Changed
-            } else if reconcile_seek {
-                pending_seek.take().filter(|_| confirmed).unwrap_or(cmd)
-            } else {
-                cmd
-            };
             // Check native metadata before a seek even if the notification for the
             // new song is still queued. Chrome has its own confirmation above.
-            let verify_song = binding.is_none() && matches!(action, Cmd::Seek { .. });
+            let verify_controls = confirmed && (!commands.waiting.is_empty() || commands.previews.iter().any(|p| matches!(p.target, PreviewTarget::Song(_)) && picked == Some(p.key)));
+            let verify_song = binding.is_none() && !checking && (matches!(cmd, Cmd::Seek { .. }) || verify_controls);
             let mut verified = !verify_song;
             if let Some(w) = &watch {
                 if news.song || news.players || handoff.is_some() {
@@ -809,6 +922,17 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 }
             }
             let now = now.filter(|t| !t.title.is_empty());
+            // A session key alone outlives a song. Check the fresh revision above
+            // before releasing a preview press for a player without a tab token.
+            let skipped = !chrome.waiting()
+                && commands.finish_previews(picked, |press| {
+                    let video = chrome.get(press.key);
+                    if !confirmed || video.is_some_and(|b| !b.confirmed()) || handoff == Some(press.key) {
+                        return false;
+                    }
+                    let target = preview_target(video.map(|b| b.token), now.as_ref().filter(|_| verified && picked == Some(press.key)));
+                    transports.iter().find(|p| press.matches(p.key, target, Instant::now())).is_some_and(|p| p.press(press.button, video.map(|b| b.playing())).unwrap_or(false))
+                });
             // Keep a paused system card through a temporary metadata failure.
             let timeline = timeline.filter(|_| now.is_some());
             let now = now.or_else(|| last.as_ref().filter(|t| t.sources != 0 && t.revision == revision && watch.is_some()).cloned());
@@ -816,32 +940,45 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             let priority =
                 selection.preserve_choice(choice, picked, &mut before_choice, |key| chrome.waiting() || (waiting_for_title && picked == Some(key)) || chrome.get(key).is_some_and(|b| !b.confirmed()));
             let now = selection.displayed(now, &browser, priority, &quiet);
-            // A queued action must still belong to the published and current track.
-            if let Some((t, old)) = now.as_ref().zip(last.as_ref()).filter(|(t, old)| old.revision == t.revision) {
-                if browser_command(t, action) {
-                    let _ = browser_commands.send(action);
-                } else if let Some((p, timeline)) = transport.zip(timeline).filter(|_| t.sources != 0 && t.revision == revision && binding.is_none_or(|b| b.confirmed() && !checking)) {
-                    if let Cmd::BrowserSelect { revision: id, window, deadline } = action {
-                        if let Some(token) = bound.filter(|_| id == revision && t.browser_window == Some(window)) {
-                            chrome.select(token, window, deadline);
-                        }
-                    }
-                    // A toggle means play or pause as shown at the time of the click.
-                    // Transport::press rechecks that state and the available controls.
-                    if let Some(button) = transport_button(old, action) {
-                        let _ = p.press(button, binding.map(|b| b.playing()));
-                    }
-                    if let Some(position) = seek_target(action, revision, verified && t.can_seek) {
-                        let moved = answer(p.session.TryChangePlaybackPositionAsync(timeline.ticks(position))).unwrap_or(false);
-                        if !moved {
-                            last = None;
-                        }
-                        refresh = Some(Instant::now() + Duration::from_millis(300));
+            let reconcile = !checking && !commands.waiting.is_empty();
+            if checking {
+                if let Some(old) = last.as_ref().filter(|t| t.sources != 0 && t.revision == revision) {
+                    if let Some(deadline) = chrome.deadline() {
+                        commands.defer(old, cmd, deadline);
                     }
                 }
             }
-            let redraw = (reconcile_seek && !confirmed) || !verified || cmd == Cmd::Refresh || (cmd == Cmd::Browser && now.as_ref().is_some_and(|t| t.sources == 0));
-            if selection.publish(&now, &last, redraw) {
+            let target = now.as_ref().filter(|_| !skipped && binding.is_none_or(|b| b.confirmed()));
+            let pending = if reconcile { Some(commands.finish(target, confirmed, verified, Instant::now)) } else { None };
+            let mut sent = false;
+            // A queued action must still belong to the published and current track.
+            if let Some((t, old)) = now.as_ref().zip(last.as_ref()).filter(|(t, old)| old.revision == t.revision) {
+                if browser_command(t, cmd) {
+                    let _ = browser_commands.send(cmd);
+                } else if let Some((p, timeline)) = transport.zip(timeline).filter(|_| t.sources != 0 && t.revision == revision && !checking && binding.is_none_or(|b| b.confirmed())) {
+                    let requests = pending.into_iter().flatten().chain(control(old, cmd));
+                    sent = dispatch(requests, |request| match request {
+                        Control::Select(window, deadline) => {
+                            if let Some(token) = bound.filter(|_| t.browser_window == Some(window) && Instant::now() < deadline) {
+                                chrome.select(token, window, deadline);
+                            }
+                            false
+                        }
+                        Control::Press(button) => p.press(button, binding.map(|b| b.playing())).unwrap_or(false),
+                        Control::Seek(position) => {
+                            let moved = verified && t.can_seek && answer(p.session.TryChangePlaybackPositionAsync(timeline.ticks(position))).unwrap_or(false);
+                            commands.refresh |= !moved;
+                            refresh = Some(Instant::now() + Duration::from_millis(300));
+                            moved
+                        }
+                    }) && reconcile;
+                }
+            }
+            if sent {
+                refresh = Some(Instant::now() + Duration::from_millis(300));
+            }
+            let redraw = commands.redraw(sent, checking, reconcile || cmd == Cmd::Refresh) || !verified || (cmd == Cmd::Browser && now.as_ref().is_some_and(|t| t.sources == 0));
+            if !sent && selection.publish(&now, &last, redraw) {
                 last = now.clone();
                 post(now);
             }
@@ -948,6 +1085,151 @@ pub(crate) mod tests {
         assert_eq!(now, chrome);
         assert!(selected.publish(&now, &last, false));
         assert!(selected.publish(&None, &now, false), "closing the last source still closes the player");
+    }
+
+    #[test]
+    fn chrome_poll_keeps_commands_for_the_current_video() {
+        let track = Track { browser_window: Some(123), can_next: true, can_prev: true, ..paused_track() };
+        let mut held = ChromeCommands::default();
+        let deadline = Instant::now() + Duration::from_millis(700);
+        let select = Cmd::BrowserSelect { revision: 2, window: 123, deadline };
+        for c in [Cmd::Toggle(2), Cmd::Next(2), Cmd::Prev(2), select] {
+            held.defer(&track, c, deadline);
+        }
+        assert_eq!(held.waiting.len(), 4);
+        let actions: Vec<_> = held.finish(Some(&track), true, true, Instant::now).collect();
+        assert_eq!(actions, [Control::Press(Button::Play), Control::Press(Button::Next), Control::Press(Button::Previous), Control::Select(123, deadline)]);
+        assert_eq!(held.finish(Some(&track), true, true, Instant::now).count(), 0);
+    }
+
+    #[test]
+    fn cancelled_chrome_commands_do_not_replay() {
+        let track = Track { browser_window: Some(123), ..paused_track() };
+        let next = Track { revision: 3, ..track.clone() };
+        let mut held = ChromeCommands::default();
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(700);
+        for (target, at) in [(None, now), (Some(&next), now), (Some(&track), deadline)] {
+            held.defer(&track, Cmd::Toggle(2), deadline);
+            assert_eq!(held.finish(target, true, true, || at).count(), 0);
+            assert_eq!(held.finish(Some(&track), true, true, || now).count(), 0);
+        }
+        held.defer(&track, Cmd::Toggle(2), deadline);
+        held.defer(&track, Cmd::Toggle(2), deadline);
+        held.defer(&track, Cmd::BrowserSelect { revision: 2, window: 123, deadline: now }, deadline);
+        assert_eq!(held.finish(Some(&track), true, true, || now).collect::<Vec<_>>(), [Control::Press(Button::Pause)]);
+    }
+
+    #[test]
+    fn chrome_poll_releases_only_verified_commands_including_native_seeks() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(700);
+        for window in [None, Some(123)] {
+            let track = Track { browser_window: window, ..paused_track() };
+            let mut commands = ChromeCommands::default();
+            let seek = |position| Cmd::Seek { revision: track.revision, position };
+            for (confirmed, verified) in [(true, true), (false, true), (true, false), (false, false)] {
+                commands.defer(&track, seek(41.), deadline);
+                commands.defer(&track, Cmd::Toggle(track.revision), deadline);
+                commands.defer(&track, seek(51.), deadline);
+                let pending = !commands.waiting.is_empty();
+                let actions: Vec<_> = commands.finish(Some(&track), confirmed, verified, || now).collect();
+                if confirmed && verified {
+                    assert_eq!(actions, [Control::Press(Button::Play), Control::Seek(51.)]);
+                } else {
+                    assert!(actions.is_empty());
+                    let card = Some(track.clone());
+                    assert!(Selection::default().publish(&card, &card, commands.redraw(false, false, pending)));
+                }
+                assert_eq!(commands.finish(Some(&track), true, true, || now).count(), 0);
+            }
+            let replacement = Track { revision: track.revision + 1, ..track.clone() };
+            let disabled = Track { can_seek: false, ..track.clone() };
+            for (target, at) in [(None, now), (Some(&replacement), now), (Some(&disabled), now), (Some(&track), deadline)] {
+                commands.defer(&track, seek(51.), deadline);
+                assert_eq!(commands.finish(target, true, true, || at).count(), 0);
+                assert_eq!(commands.finish(Some(&track), true, true, || now).count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_skip_or_slow_seek_invalidates_subsequent_commands_in_the_poll() {
+        let track = Track { can_next: true, can_prev: true, ..paused_track() };
+        let seek = Cmd::Seek { revision: track.revision, position: 51. };
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(700);
+        let mut commands = ChromeCommands::default();
+        for skip in [Cmd::Next(track.revision), Cmd::Prev(track.revision)] {
+            for pair in [[skip, seek], [seek, skip]] {
+                let clock = std::cell::Cell::new(start);
+                for cmd in pair {
+                    commands.defer(&track, cmd, deadline);
+                }
+                let mut sent = vec![];
+                let actions = commands.finish(Some(&track), true, true, || clock.get());
+                dispatch(actions, |request| {
+                    sent.push(request);
+                    if matches!(request, Control::Seek(_)) {
+                        clock.set(deadline);
+                    }
+                    true
+                });
+                assert_eq!(sent, [control(&track, pair[0]).unwrap()]);
+                assert!(commands.waiting.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_preview_skip_cancels_only_commands_for_the_same_player() {
+        let track = paused_track();
+        let deadline = Instant::now() + Duration::from_millis(700);
+        for (picked, success) in [(1, true), (2, true), (1, false)] {
+            let mut held = ChromeCommands::default();
+            held.defer(&track, Cmd::Seek { revision: track.revision, position: 51. }, deadline);
+            for (key, button) in [(1, Button::Next), (1, Button::Pause), (2, Button::Pause)] {
+                held.previews.push(PreviewPress { key, button, target: PreviewTarget::Video(key), until: deadline });
+            }
+            let mut sent = vec![];
+            let skipped = held.finish_previews(Some(picked), |press| {
+                sent.push(press.key);
+                success
+            });
+            assert_eq!(sent, if success { vec![1, 2] } else { vec![1, 1, 2] });
+            let actions = held.finish((!skipped).then_some(&track), true, true, Instant::now);
+            assert_eq!(actions.count(), usize::from(picked != 1 || !success));
+        }
+    }
+
+    #[test]
+    fn chrome_preview_press_stays_with_its_session_and_video() {
+        let now = Instant::now();
+        let press = PreviewPress { key: 12, target: PreviewTarget::Video(6), button: Button::Pause, until: now + Duration::from_millis(700) };
+        assert!(press.matches(12, preview_target(Some(6), None), now));
+        assert!(!press.matches(13, preview_target(Some(6), None), now));
+        assert!(!press.matches(12, preview_target(Some(7), None), now));
+        assert!(!press.matches(12, None, now));
+        assert!(!press.matches(12, preview_target(Some(6), None), press.until));
+        let mut song = paused_track();
+        let native = PreviewPress { target: preview_target(None, Some(&song)).unwrap(), ..press };
+        assert!(native.matches(12, preview_target(None, Some(&song)), now));
+        assert!(!native.matches(12, preview_target(None, None), now));
+        song.revision += 1;
+        assert!(!native.matches(12, preview_target(None, Some(&song)), now));
+    }
+
+    #[test]
+    fn chrome_reconciles_rejected_commands_immediately_and_sent_commands_after_refresh() {
+        let mut commands = ChromeCommands::default();
+        let unchanged = Some(paused_track());
+        let mut publishes = |sent, checking, reconcile| Selection::default().publish(&unchanged, &unchanged, commands.redraw(sent, checking, reconcile));
+        assert!(publishes(false, false, true), "refused");
+        assert!(!publishes(true, false, true), "sample before a successful seek or toggle");
+        assert!(!publishes(false, false, false), "unrelated event before refresh");
+        assert!(!publishes(false, true, true), "refresh started another scan");
+        assert!(publishes(false, false, false), "new sample");
+        assert!(!publishes(false, false, false), "no duplicate");
     }
 
     #[test]

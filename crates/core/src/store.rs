@@ -127,6 +127,10 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_checked(path, bytes, || Ok(true)).map(drop)
+}
+
+pub(crate) fn write_checked(path: &Path, bytes: &[u8], check: impl FnOnce() -> std::io::Result<bool>) -> std::io::Result<bool> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -135,18 +139,21 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Relaxed)));
     let tmp = path.with_file_name(name);
-    let done = write_beside(path, &tmp, bytes);
-    if done.is_err() {
+    let done = write_beside(path, &tmp, bytes, check);
+    if !matches!(done, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
     }
     done
 }
-fn write_beside(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_beside(path: &Path, tmp: &Path, bytes: &[u8], check: impl FnOnce() -> std::io::Result<bool>) -> std::io::Result<bool> {
     let mut f = std::fs::File::create(tmp)?;
     f.write_all(bytes)?;
     // Or a power cut could leave the new name with nothing behind it.
     f.sync_all()?;
     drop(f);
+    if !check()? {
+        return Ok(false);
+    }
     let mut unread = UNREAD.lock().unwrap();
     if let Some(bad) = unread.get(path) {
         match keep_bad_now(path, bad, false) {
@@ -157,7 +164,13 @@ fn write_beside(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
     }
     drop(unread);
-    std::fs::rename(tmp, path)
+    std::fs::rename(tmp, path)?;
+    Ok(true)
+}
+
+/// A freshly checked settings file supersedes any failed backup recorded at startup.
+pub(crate) fn checked_config(path: &Path) {
+    UNREAD.lock().unwrap().remove(path);
 }
 /// What is left in our folder of writing that was cut short. Nobody writes for an hour.
 pub fn tidy(dir: &Path) {
@@ -174,8 +187,9 @@ static WRITER: OnceLock<Sender<Job>> = OnceLock::new();
 
 /// Writes files one after the other on a thread of its own, so that nothing on the screen waits for the disk.
 pub struct Writer(Sender<Job>);
+type WriteFile = Box<dyn FnOnce(&Path) -> std::io::Result<()> + Send>;
 enum Job {
-    Write(PathBuf, Vec<u8>, Seal, Option<Sender<()>>),
+    Write(PathBuf, WriteFile),
     /// Says when everything before it is done.
     Done(Sender<()>),
 }
@@ -187,11 +201,9 @@ impl Writer {
         let _ = std::thread::Builder::new().name("writer".into()).spawn(move || {
             for job in jobs {
                 match job {
-                    Job::Write(path, bytes, seal, saved) => {
-                        if seal(bytes).and_then(|b| write_atomic(&path, &b)).is_err() {
+                    Job::Write(path, write) => {
+                        if write(&path).is_err() {
                             failed(&path);
-                        } else if let Some(saved) = saved {
-                            let _ = saved.send(());
                         }
                     }
                     Job::Done(to) => drop(to.send(())),
@@ -207,11 +219,17 @@ impl Writer {
     }
     /// Signal only after the file has actually been replaced.
     pub fn write_confirmed(&self, path: PathBuf, bytes: Vec<u8>, seal: Seal, saved: Option<Sender<()>>) -> std::io::Result<()> {
-        if let Err(SendError(Job::Write(path, bytes, seal, saved))) = self.0.send(Job::Write(path, bytes, seal, saved)) {
-            write_atomic(&path, &seal(bytes)?)?;
+        self.write_with(path, move |path| {
+            write_atomic(path, &seal(bytes)?)?;
             if let Some(saved) = saved {
                 let _ = saved.send(());
             }
+            Ok(())
+        })
+    }
+    pub(crate) fn write_with(&self, path: PathBuf, write: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static) -> std::io::Result<()> {
+        if let Err(SendError(Job::Write(path, write))) = self.0.send(Job::Write(path, Box::new(write))) {
+            write(&path)?;
         }
         Ok(())
     }

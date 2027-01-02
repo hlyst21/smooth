@@ -278,27 +278,7 @@ pub const BIG: u32 = 720;
 /// folder of its own.
 fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<Copied> {
     let incoming = IncomingPicture::begin();
-    let dir = data_dir().join("stash");
-    // The same picture gets the same name, so copying it twice keeps it once.
-    let sum = picture_sum(p.w, p.h, &p.bgra);
-    let own = dir.join(format!("{sum:016x}"));
-    // Versions before 0.4 had no folders.
-    let old = own.with_extension("png");
-    let there = || std::fs::read_dir(&own).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png"));
-    let path = Some(old).filter(|o| o.exists()).or_else(there).unwrap_or_else(|| {
-        let what = if shot { tr("Screenshot") } else { tr("Picture") };
-        own.join(format!("{what} {}.png", date::stamp(os::util::local_now())))
-    });
-    let bytes = match os::vault::read(&path) {
-        Ok(b) => b.len(),
-        // Not there yet, or sealed with a key that is gone.
-        Err(_) => {
-            let b = png.map_or_else(|| os::image::png(p), |b| Ok(b.to_vec())).ok()?;
-            let n = b.len();
-            smooth_core::store::write_atomic(&path, &os::vault::seal(b).ok()?).ok()?;
-            n
-        }
-    };
+    let (path, bytes) = save_picture(&data_dir().join("stash"), p, png, shot)?;
     let k = (BIG as f32 / p.w.max(p.h) as f32).min(1.0);
     Some(Copied {
         _incoming: Some(incoming),
@@ -306,6 +286,60 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<Copied> {
         small: shot.then(|| p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
         kind: StashKind::Image(path.to_string_lossy().into_owned()),
     })
+}
+
+fn save_picture(dir: &Path, p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<(PathBuf, usize)> {
+    let sum = picture_sum(p.w, p.h, &p.bgra);
+    // Clipboard and drag-in workers must agree on a name before either publishes its copy.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _saving = SAVING.lock().unwrap();
+    std::fs::create_dir_all(dir).ok()?;
+    // Vary the last four digits on collisions. Check even after a gap: the first
+    // picture may have left the history while a later one is still there.
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let stem = name.strip_suffix(".png").unwrap_or(&name);
+        let Ok(key) = u64::from_str_radix(stem, 16) else { continue };
+        if stem.len() == 16 && (sum ^ key) <= u16::MAX as u64 {
+            candidates.push((sum ^ key, name.ends_with(".png"), entry));
+        }
+    }
+    candidates.sort_by_key(|(offset, legacy, _)| (*offset, !legacy));
+    let mut free = 0;
+    for (offset, legacy, entry) in candidates {
+        if offset == free {
+            free += 1;
+        }
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() || kind.is_dir() == legacy {
+            continue;
+        }
+        let path = if kind.is_dir() {
+            let Ok(files) = std::fs::read_dir(entry.path()) else { continue };
+            let Some(path) = files.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png") && !p.is_symlink()) else { continue };
+            path
+        } else {
+            // Versions before 0.4 had no folders.
+            entry.path()
+        };
+        if let Ok(bytes) = os::vault::read(&path) {
+            if os::image::decode(&bytes, 0).as_ref().is_ok_and(|stored| stored == p) {
+                return Some((path, bytes.len()));
+            }
+        }
+    }
+    let key = sum ^ u64::from(u16::try_from(free).ok()?);
+    let own = dir.join(format!("{key:016x}"));
+    let what = if shot { tr("Screenshot") } else { tr("Picture") };
+    let path = own.join(format!("{what} {}.png", date::stamp(os::util::local_now())));
+    let b = png.map_or_else(|| os::image::png(p), |b| Ok(b.to_vec())).ok()?;
+    let n = b.len();
+    let sealed = os::vault::seal(b).ok()?;
+    std::fs::create_dir(&own).ok()?;
+    smooth_core::store::write_atomic(&path, &sealed).ok()?;
+    Some((path, n))
 }
 
 pub fn reads(link: &Link) {
@@ -888,6 +922,87 @@ pub fn load_settings(link: &Link) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_pictures_survive_collisions_reopening_and_cleanup() {
+        use smooth_core::stash::{names, strays, Stash};
+        use std::fs;
+        use std::time::SystemTime;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        let root = std::env::temp_dir().join(format!("smooth-collision-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir = root.join("stash");
+        let a = Pixels { w: 1, h: 1, bgra: vec![0, 0, 0, 255] };
+        let b = Pixels { w: 2, h: 1, bgra: vec![224, 3, 0, 255, 0, 0, 0, 0] };
+        let sum = picture_sum(a.w, a.h, &a.bgra);
+        assert_eq!(sum, picture_sum(b.w, b.h, &b.bgra));
+        let start = std::sync::Barrier::new(4);
+        let copy = |p: &Pixels| {
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.unwrap();
+            start.wait();
+            let path = save_picture(&dir, p, None, false).unwrap().0;
+            unsafe { CoUninitialize() };
+            path
+        };
+        let [pa, pb, again_a, again_b] = std::thread::scope(|s| [&a, &b, &a, &b].map(|p| s.spawn(move || copy(p))).map(|t| t.join().unwrap()));
+        assert_ne!(pa, pb);
+        assert_eq!(pa, again_a);
+        assert_eq!(pb, again_b);
+        let mut stash = Stash::default();
+        for path in [&pa, &pb, &pa] {
+            stash.push(StashKind::Image(path.to_string_lossy().into_owned()), 1, None);
+        }
+        let list = root.join("stash.json");
+        smooth_core::store::write_atomic(&list, &os::vault::seal(serde_json::to_vec(&stash).unwrap()).unwrap()).unwrap();
+        let mut reopened = smooth_core::store::load_with::<Stash>(&list, os::vault::unseal);
+        assert_eq!(reopened.items.len(), 2);
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.unwrap();
+        for (item, expected) in reopened.items.iter().zip([&a, &b]) {
+            let StashKind::Image(path) = &item.kind else { panic!("lost picture") };
+            assert_eq!(&os::image::decode(&os::vault::read(path).unwrap(), 0).unwrap(), expected);
+        }
+        let first = dir.join(format!("{sum:016x}"));
+        let (index, other, path) = if pa.starts_with(&first) { (0, &b, pb) } else { (1, &a, pa) };
+        reopened.remove(reopened.items[index].id);
+        let later = SystemTime::now() + Duration::from_secs(31 * 86400);
+        assert_eq!(strays(&dir, &names(&reopened.items), &root.join("stash.bad"), later), [first.as_path()]);
+        fs::remove_dir_all(first).unwrap();
+        assert_eq!(save_picture(&dir, other, None, false).unwrap().0, path);
+        assert_eq!(strays(&dir, &names(&[]), &root.join("stash.bad"), later), [path.parent().unwrap()]);
+        unsafe { CoUninitialize() };
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_pictures_only_reuse_a_verified_legacy_png() {
+        use std::fs;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.unwrap();
+        let root = std::env::temp_dir().join(format!("smooth-legacy-picture-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let p = Pixels { w: 1, h: 1, bgra: vec![0, 0, 0, 255] };
+        let png = os::image::png(&p).unwrap();
+        let old = root.join(format!("{:016x}.png", picture_sum(p.w, p.h, &p.bgra)));
+        fs::write(&old, &png).unwrap();
+        assert_eq!(save_picture(&root, &p, None, false).unwrap().0, old);
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&old).unwrap();
+        let (new, _) = save_picture(&root, &p, Some(&png), true).unwrap();
+        drop(held);
+        assert_ne!(new, old);
+        assert_eq!(fs::read(&old).unwrap(), png);
+        assert_eq!(os::vault::read(&new).unwrap(), png);
+        assert_eq!(save_picture(&root, &p, None, false).unwrap().0, old);
+        fs::remove_dir_all(new.parent().unwrap()).unwrap();
+        let other = os::image::png(&Pixels { w: 1, h: 1, bgra: vec![9, 0, 0, 255] }).unwrap();
+        fs::write(&old, &other).unwrap();
+        assert_ne!(save_picture(&root, &p, None, false).unwrap().0, old);
+        assert_eq!(fs::read(&old).unwrap(), other);
+        unsafe { CoUninitialize() };
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn codex_finds_a_resumed_session_in_an_old_folder() {

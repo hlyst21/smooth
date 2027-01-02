@@ -219,11 +219,16 @@ fn plain_hour(say: Say, low: &[String], at: usize, beside_day: bool, today: Date
     let mut end = i + 1 + half.unwrap_or(0);
     // "a las 15 horas" counts to twenty-four.
     let hours = low.get(end).is_some_and(|w| has(say, |w| &w.hours, w));
+    let part_of_day = |i| phrase(say, |w| &w.am, low, i).is_some() || phrase(say, |w| &w.pm, low, i).is_some();
+    // Leave the whole phrase to time_at when the word for hours begins it: "2 часа дня".
+    if hours && part_of_day(end) {
+        return None;
+    }
     end += hours as usize;
     end += (said > 0 && low.get(end).is_some_and(|w| has(say, |w| &w.endings, w))) as usize;
     let next = end + phrase(say, |w| &w.joiners, low, end).unwrap_or(0);
     // "at 5 pm" and "um 15 Uhr" say it all, "de las 9 a las 11" and "a las 9 y diez" are not understood.
-    let part = phrase(say, |w| &w.am, low, end).or_else(|| phrase(say, |w| &w.pm, low, end)).or_else(|| phrase(say, |w| &w.clock, low, end)).is_some();
+    let part = part_of_day(end) || phrase(say, |w| &w.clock, low, end).is_some();
     let more = |i: usize| low.get(i).is_some_and(|w| has(say, |w| &w.more, w));
     let range = at > 0 && (more(at - 1) || more(at) && number(&low[at - 1]));
     if said == 0 || !(beside_day || end == low.len() || before_day(end)) || part || range || more(end) {
@@ -719,6 +724,9 @@ mod tests {
     fn some() -> Vec<&'static Words> {
         say(&["en", "pl", "ru"])
     }
+    fn expected_entry(code: &str, text: &str, today: Date) -> Entry {
+        read(&say(&["en", code]), text, today, today).unwrap_or_else(|| panic!("{code}: {text} -> None"))
+    }
     #[test]
     fn understands() {
         let t = Date::new(2026, 12, 24); // Thursday
@@ -814,7 +822,7 @@ mod tests {
             ("en", "I am at 5:30 with Bob", "I am with Bob", 0, 330),
         ];
         for (code, text, title, ahead, minutes) in all {
-            let e = read(&say(&["en", code]), text, t, t).unwrap();
+            let e = expected_entry(code, text, t);
             assert_eq!((e.title.as_str(), e.day, e.minutes), (title, t.add(ahead), Some(minutes)), "{text}");
         }
     }
@@ -1056,7 +1064,7 @@ mod tests {
             ("hi", "सोमवार को मीटिंग", "मीटिंग", 4, None),
         ];
         let wrong = all.iter().filter_map(|(code, text, title, ahead, time)| {
-            let e = read(&say(&["en", code]), text, t, t)?;
+            let e = expected_entry(code, text, t);
             let got = (e.title.as_str(), e.day.days() - t.days(), e.minutes);
             (got != (*title, *ahead, *time)).then(|| format!("{code}: {text} -> {got:?}"))
         });
@@ -1157,6 +1165,10 @@ mod tests {
             ("ru", "Кино завтра в 7 часов вечера", "Кино", 1, Some(1140)),
             ("ru", "Кино завтра вечером в 7:30", "Кино", 1, Some(1170)),
             ("ru", "Обед в 2 часа дня", "Обед", 0, Some(840)),
+            ("ru", "Обед завтра в 2 часа дня", "Обед", 1, Some(840)),
+            ("ru", "Обед в 2 часа дня завтра", "Обед", 1, Some(840)),
+            ("ru", "Поезд завтра в 3 часа ночи", "Поезд", 1, Some(180)),
+            ("ru", "Заказ завтра в 5 часов дня", "Заказ", 1, Some(1020)),
             ("ru", "Отпуск 3 дня", "Отпуск 3 дня", 0, None),
             ("ru", "Вечером 2 таблетки", "Вечером 2 таблетки", 0, None),
             ("it", "Dentista domani alle 15", "Dentista", 1, Some(900)),
@@ -1176,7 +1188,7 @@ mod tests {
             ("pt", "Trabalho das 9 às 11", "Trabalho das 9 às 11", 0, None),
         ];
         for (code, text, title, ahead, minutes) in all {
-            let e = read(&say(&["en", code]), text, t, t).unwrap();
+            let e = expected_entry(code, text, t);
             assert_eq!((e.title.as_str(), e.day, e.minutes), (title, t.add(ahead), minutes), "{text}");
         }
     }
@@ -1219,7 +1231,7 @@ mod tests {
             ("Estudiar 3 y media horas", "Estudiar 3 y media horas", 0, None),
         ];
         let wrong = all.iter().filter_map(|(text, title, ahead, time)| {
-            let e = read(&say(&["en", "es"]), text, t, t)?;
+            let e = expected_entry("es", text, t);
             let got = (e.title.as_str(), e.day.days() - t.days(), e.minutes);
             (got != (*title, *ahead, *time)).then(|| format!("{text} -> {got:?}"))
         });
@@ -1241,7 +1253,7 @@ mod tests {
             ("pt", "Ligar para o Meio-dia Bar", "Ligar para o Meio-dia Bar", "2026-12-24", None),
         ];
         let wrong = all.iter().filter_map(|(code, text, title, day, time)| {
-            let e = read(&say(&["en", code]), text, t, t)?;
+            let e = expected_entry(code, text, t);
             let got = (e.title.as_str(), e.day.key(), e.minutes);
             (got != (*title, day.to_string(), *time)).then(|| format!("{code}: {text} -> {got:?}"))
         });
@@ -1265,7 +1277,7 @@ mod tests {
             ("pt", "Trocar 5 dez por 10", "Trocar 5 dez por 10", "2026-12-24", None),
         ];
         let wrong = all.iter().filter_map(|(code, text, title, day, time)| {
-            let e = read(&say(&["en", code]), text, t, t)?;
+            let e = expected_entry(code, text, t);
             let got = (e.title.as_str(), e.day.key(), e.minutes);
             (got != (*title, day.to_string(), *time)).then(|| format!("{code}: {text} -> {got:?}"))
         });
@@ -1381,7 +1393,7 @@ mod tests {
             ("zh-tw", "2028年1月5日 看牙醫", "看牙醫", "2028-01-05", None),
         ];
         let wrong = all.iter().filter_map(|(code, text, title, day, time)| {
-            let e = read(&say(&["en", code]), text, t, t)?;
+            let e = expected_entry(code, text, t);
             let got = (e.title.as_str(), e.day.key(), e.minutes);
             (got != (*title, day.to_string(), *time)).then(|| format!("{code}: {text} -> {got:?}"))
         });

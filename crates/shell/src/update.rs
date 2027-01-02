@@ -1,6 +1,6 @@
 //! Updating. The new version is fetched, checked and tried before anything is replaced. The old file
 //! stays next to it, and that old program watches over the first seconds of the new one: if it does not
-//! start, everything goes back to how it was.
+//! start, the old version is restored once the new process has stopped.
 use crate::jobs::{Link, Msg};
 use crate::state::{Stage, Update};
 use crate::{guard, win};
@@ -190,10 +190,11 @@ fn wait(p: &mut Child, time: Duration) -> Option<bool> {
         if let Ok(Some(s)) = p.try_wait() {
             return Some(s.success());
         }
-        if since.elapsed() > time {
+        let left = time.saturating_sub(since.elapsed());
+        if left.is_zero() {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(left.min(Duration::from_millis(50)));
     }
 }
 
@@ -216,27 +217,43 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
         guard::ended(pid, Duration::from_secs(5));
     }
     let start = || Command::new(&exe).args(args).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
-    let ok = start().is_ok_and(|mut p| match wait(&mut p, Duration::from_secs(20)) {
-        // Somebody may have closed it already.
-        Some(ok) => ok,
-        None if win::there() => true,
-        None => {
-            let _ = p.kill();
-            let _ = p.wait();
-            false
-        }
-    });
-    if ok {
-        return;
-    }
-    // Its guard may still be busy with the taskbar, so the file can be renamed but not deleted.
-    let _ = std::fs::remove_file(new(&exe));
-    if swap_exe(&exe, &me, &new(&exe)).is_ok() {
+    watch_update(&exe, &me, start, wait, win::there, Child::kill, || {
         let mut m: Memory = store::load(&memory_file());
         m.failed = version.into();
         let _ = store::save(&memory_file(), &m);
+    });
+}
+
+fn watch_update<P>(
+    exe: &Path,
+    previous: &Path,
+    mut start: impl FnMut() -> std::io::Result<P>,
+    mut wait: impl FnMut(&mut P, Duration) -> Option<bool>,
+    ready: impl FnOnce() -> bool,
+    kill: impl FnOnce(&mut P) -> std::io::Result<()>,
+    mark_failed: impl FnOnce(),
+) {
+    if let Ok(mut p) = start() {
+        match wait(&mut p, Duration::from_secs(20)) {
+            // Somebody may have closed it already.
+            Some(true) => return,
+            Some(false) => (),
+            None if ready() => return,
+            None => {
+                // Even a failed kill can race with exit. Only a confirmed exit permits rollback.
+                let _ = kill(&mut p);
+                if wait(&mut p, Duration::from_secs(5)).is_none() {
+                    return;
+                }
+            }
+        }
     }
-    let _ = start();
+    // Its guard may still be busy with the taskbar, so the file can be renamed but not deleted.
+    let _ = std::fs::remove_file(new(exe));
+    if swap_exe(exe, previous, &new(exe)).is_ok() {
+        mark_failed();
+        let _ = start();
+    }
 }
 
 #[cfg(test)]
@@ -342,6 +359,92 @@ mod tests {
         assert_eq!(handover_target(&old(exe)).as_deref(), cfg!(feature = "fork-updates").then_some(exe));
         assert_eq!(handover_target(exe), None);
     }
+    #[test]
+    fn a_hung_update_must_exit_before_rollback() {
+        let dir = std::env::temp_dir().join(format!("smooth-hung-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("smooth.exe");
+        for (kill_ok, exited) in [(false, false), (true, false), (false, true), (true, true)] {
+            std::fs::write(&exe, "current").unwrap();
+            std::fs::write(old(&exe), "previous").unwrap();
+            std::fs::write(new(&exe), "staged").unwrap();
+            let mut starts = Vec::new();
+            let mut waits = Vec::new();
+            let mut failed = false;
+            let mut killed = false;
+            watch_update(
+                &exe,
+                &old(&exe),
+                || {
+                    starts.push(std::fs::read_to_string(&exe)?);
+                    Ok(())
+                },
+                |_, time| {
+                    waits.push(time);
+                    (waits.len() == 2 && exited).then_some(false)
+                },
+                || false,
+                |_| {
+                    killed = true;
+                    if kill_ok {
+                        Ok(())
+                    } else {
+                        Err(std::io::ErrorKind::PermissionDenied.into())
+                    }
+                },
+                || failed = true,
+            );
+            assert!(killed);
+            assert_eq!(waits, [Duration::from_secs(20), Duration::from_secs(5)]);
+            assert_eq!(failed, exited);
+            if exited {
+                assert_eq!(starts, ["current", "previous"]);
+                assert_eq!(std::fs::read_to_string(&exe).unwrap(), "previous");
+                assert_eq!(std::fs::read_to_string(new(&exe)).unwrap(), "current");
+                assert!(!old(&exe).exists());
+            } else {
+                assert_eq!(starts, ["current"]);
+                assert_eq!(std::fs::read_to_string(&exe).unwrap(), "current");
+                assert_eq!(std::fs::read_to_string(old(&exe)).unwrap(), "previous");
+                assert_eq!(std::fs::read_to_string(new(&exe)).unwrap(), "staged");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_ready_update_and_a_failed_rename_do_not_restart_the_new_version() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("smooth-restart-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("smooth.exe");
+        std::fs::write(&exe, "current").unwrap();
+        std::fs::write(old(&exe), "previous").unwrap();
+        for exit in [None, Some(true), Some(false)] {
+            std::fs::write(new(&exe), "staged").unwrap();
+            let held = (exit == Some(false)).then(|| std::fs::OpenOptions::new().read(true).share_mode(0).open(old(&exe)).unwrap());
+            let mut starts = 0;
+            watch_update(
+                &exe,
+                &old(&exe),
+                || {
+                    starts += 1;
+                    Ok(())
+                },
+                |_, _| exit,
+                || true,
+                |_| panic!("unexpected kill"),
+                || panic!("unexpected rollback"),
+            );
+            drop(held);
+            assert_eq!(starts, 1);
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), "current");
+            assert_eq!(std::fs::read_to_string(old(&exe)).unwrap(), "previous");
+            assert_eq!(new(&exe).exists(), exit != Some(false));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_failed_handover_keeps_the_program_at_its_original_path() {
         let dir = std::env::temp_dir().join(format!("smooth-handover-{}", std::process::id()));

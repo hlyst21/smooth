@@ -6,7 +6,8 @@ use crate::stash::Stash;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 macro_rules! choice {
     ($(#[$m:meta])* $n:ident { $($v:ident),+ }) => {
@@ -1542,12 +1543,7 @@ impl Config {
         c
     }
     pub fn load(path: &Path) -> Config {
-        let Some(t) = crate::store::read(path) else { return Config::default() };
-        if t.parse::<toml::Table>().is_err() {
-            // A slip made by hand would otherwise be lost for good with the next change.
-            let _ = crate::store::keep_as(path, path.with_extension("broken.toml"), true);
-        }
-        Config::parse(&t)
+        ConfigFile::load(path).0
     }
     /// What the settings file says.
     pub fn text(&self) -> std::io::Result<String> {
@@ -1555,6 +1551,67 @@ impl Config {
     }
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         crate::store::write_atomic(path, self.text()?.as_bytes())
+    }
+}
+
+/// What the editor last gave us, or the writer last successfully replaced it with.
+#[derive(Default)]
+pub struct ConfigFile(Arc<Mutex<Option<String>>>);
+
+impl ConfigFile {
+    pub fn load(path: &Path) -> (Config, Self) {
+        let Some(t) = crate::store::read(path) else { return Default::default() };
+        if t.parse::<toml::Table>().is_err() {
+            let _ = crate::store::keep_as(path, path.with_extension("broken.toml"), true);
+            return Default::default();
+        }
+        (Config::parse(&t), Self(Arc::new(Mutex::new(Some(t)))))
+    }
+
+    pub fn reread(&mut self, bytes: &[u8]) -> Option<Config> {
+        let text = crate::store::text(bytes);
+        let changed = text.as_deref().and_then(Config::changed);
+        self.0 = Arc::new(Mutex::new(text.filter(|_| changed.is_some())));
+        changed
+    }
+
+    pub fn save(&self, writer: &crate::store::Writer, path: PathBuf, cfg: &Config, reload: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        let next = cfg.text()?;
+        let known = self.0.clone();
+        writer.write_with(path, move |path| {
+            let mut known = known.lock().unwrap();
+            // Check after flushing our temporary file. An editor may have finished while this save was queued.
+            if crate::store::write_checked(path, next.as_bytes(), || Self::can_replace(path, known.as_deref()))? {
+                *known = Some(next);
+            } else {
+                reload();
+            }
+            Ok(())
+        })
+    }
+
+    fn can_replace(path: &Path, known: Option<&str>) -> std::io::Result<bool> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        let text = crate::store::text(&bytes);
+        if text.is_none() || text.as_deref() != known {
+            if text.as_deref().and_then(Config::changed).is_some() {
+                return Ok(false);
+            }
+            crate::store::write_atomic(&path.with_extension("broken.toml"), &bytes)?;
+            let now = std::fs::read(path)?;
+            if now != bytes {
+                if crate::store::text(&now).and_then(|t| Config::changed(&t)).is_some() {
+                    return Ok(false);
+                }
+                return Err(std::io::Error::other("settings changed during backup"));
+            }
+        }
+        crate::store::checked_config(path);
+        Ok(true)
     }
 }
 
@@ -2135,6 +2192,73 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "[look\ntint = 0.5");
         let _ = (std::fs::remove_file(p), std::fs::remove_file(copy));
     }
+    #[test]
+    fn live_config_keeps_the_last_settings_and_retries_the_exact_backup() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("smooth-live-settings-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let backup = path.with_extension("broken.toml");
+        fs::write(&path, "[look]\ntint = 0.43").unwrap();
+        let (mut cfg, mut file) = ConfigFile::load(&path);
+        let broken = b"\xef\xbb\xbf[look\r\ntint = 0.75";
+        fs::write(&path, broken).unwrap();
+        if let Some(c) = file.reread(&fs::read(&path).unwrap()) {
+            cfg = c;
+        }
+        assert_eq!(cfg.look.tint, 0.43);
+        cfg.bar.hide = Hide::Always;
+        let (to, failed) = std::sync::mpsc::channel();
+        let writer = crate::store::Writer::new(move |p| to.send(p.to_owned()).unwrap());
+        fs::create_dir(&backup).unwrap();
+        file.save(&writer, path.clone(), &cfg, || panic!("unexpected reload")).unwrap();
+        writer.finish();
+        assert_eq!(failed.try_recv().unwrap(), path);
+        assert_eq!(fs::read(&path).unwrap(), broken);
+        fs::remove_dir(&backup).unwrap();
+        file.save(&writer, path.clone(), &cfg, || panic!("unexpected reload")).unwrap();
+        cfg.look.tint = 0.61;
+        file.save(&writer, path.clone(), &cfg, || panic!("unexpected reload")).unwrap();
+        writer.finish();
+        assert!(failed.try_recv().is_err());
+        assert_eq!(fs::read(&backup).unwrap(), broken);
+        assert_eq!(Config::load(&path), cfg);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn live_config_skips_a_queued_save_after_the_editor_finishes() {
+        use std::fs;
+        use std::sync::mpsc::channel;
+        let dir = std::env::temp_dir().join(format!("smooth-editor-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let corrected = b"[look]\ntint = 0.48\n# saved by editor\n";
+        fs::write(&path, corrected).unwrap();
+        let (mut cfg, mut file) = ConfigFile::load(&path);
+        fs::write(&path, b"[look").unwrap();
+        assert!(file.reread(&fs::read(&path).unwrap()).is_none());
+        cfg.look.tint = 0.81;
+        let writer = crate::store::Writer::new(|_| panic!("unexpected error"));
+        let (resume, wait) = channel();
+        writer
+            .write_with(path.clone(), move |_| {
+                wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let (send, reload) = channel();
+        file.save(&writer, path.clone(), &cfg, move || send.send(()).unwrap()).unwrap();
+        fs::write(&path, corrected).unwrap();
+        resume.send(()).unwrap();
+        writer.finish();
+        reload.try_recv().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), corrected);
+        assert_eq!(file.reread(&fs::read(&path).unwrap()).unwrap().look.tint, 0.48);
+        assert!(!path.with_extension("broken.toml").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_blocked_toml_backup_defers_the_save() {
         let dir = std::env::temp_dir().join(format!("smooth-broken-settings-{}", std::process::id()));

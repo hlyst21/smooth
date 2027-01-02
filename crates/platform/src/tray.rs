@@ -30,6 +30,7 @@ pub struct Icon {
     pub hidden: bool,
     callback: u32,
     version: u32,
+    registered_pid: u32,
     recovered_pid: Option<u32>,
 }
 
@@ -58,12 +59,12 @@ impl Icon {
     }
 }
 
-fn pin_key(r: &Request, by_guid: bool) -> String {
+fn pin_key(r: &Request, by_guid: bool, pid: u32) -> String {
     if by_guid {
         return format!("guid:{:032x}", r.guid);
     }
     let h = hwnd(r.hwnd);
-    if let Some(path) = crate::util::process_path(crate::wins::pid(h)) {
+    if let Some(path) = crate::util::process_path(pid) {
         return tray_key(&format!("app:{}", crate::util::file_stem(&path).to_lowercase()), r.uid);
     }
     // A higher-integrity process may not allow a query for its executable.
@@ -246,8 +247,9 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
                 // Drop icons whose window is already gone, so an app that crashes and restarts
                 // before the next 2-second sweep keeps its original pin key instead of getting `#2`.
                 list.retain(|i| alive(i.hwnd));
-                let key = unique_pin_key(list, pin_key(r, guid != 0));
-                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: key, ..Default::default() });
+                let registered_pid = window_pid(r.hwnd);
+                let key = unique_pin_key(list, pin_key(r, guid != 0, registered_pid));
+                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, registered_pid, pin_key: key, ..Default::default() });
                 list.len() - 1
             });
             let before = list[i].clone();
@@ -255,6 +257,9 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             // A program that names its icon by GUID may leave its window out of later requests.
             // Keep the one we know, or the icon is taken for dead and removed.
             if r.hwnd != 0 {
+                if o.hwnd != r.hwnd {
+                    o.registered_pid = window_pid(r.hwnd);
+                }
                 (o.hwnd, o.uid) = (r.hwnd, r.uid);
             }
             if r.flags & NIF_MESSAGE.0 != 0 {
@@ -282,39 +287,41 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
     }
 }
 
-fn remember_icon(retired: &mut Vec<Icon>, icon: &Icon) {
-    if icon.image.is_none() {
+fn remember_icon(retired: &mut Vec<Icon>, icon: Icon) {
+    retired.retain(|i| !i.matches(icon.guid, icon.hwnd, icon.uid));
+    if icon.image.is_none() || icon.registered_pid == 0 {
         return;
     }
-    retired.retain(|i| i.pin_key != icon.pin_key);
     if retired.len() >= 64 {
         retired.remove(0);
     }
-    retired.push(icon.clone());
+    retired.push(icon);
 }
 
 /// Some programs remove their icon and add it again without a picture for a moment (WeCom does).
 /// Keep what the same icon showed last time instead of making it vanish.
-fn reuse_icon(retired: &[Icon], icon: &mut Icon) -> bool {
-    let Some(old) = retired.iter().rev().find(|i| i.pin_key == icon.pin_key) else { return false };
-    let mut changed = false;
-    if icon.image.is_none() && old.image.is_some() {
-        icon.image = old.image.clone();
-        changed = true;
+fn reuse_icon(retired: &mut Vec<Icon>, icons: &mut [Icon], r: &Request) {
+    let Some(at) = retired.iter().position(|i| i.matches(r.named(), r.hwnd, r.uid)) else { return };
+    let old = retired.remove(at);
+    let Some(index) = icon_index(icons, r) else { return };
+    let free = !icons.iter().any(|i| i.pin_key == old.pin_key);
+    let icon = &mut icons[index];
+    if icon.registered_pid != old.registered_pid {
+        return;
     }
-    if icon.tip.is_empty() && !old.tip.is_empty() {
-        icon.tip = old.tip.clone();
-        changed = true;
+    if free {
+        icon.pin_key = old.pin_key;
     }
-    if icon.callback == 0 && old.callback != 0 {
+    if icon.image.is_none() {
+        icon.image = old.image;
+    }
+    if r.flags & NIF_TIP.0 == 0 {
+        icon.tip = old.tip;
+    }
+    if r.flags & NIF_MESSAGE.0 == 0 {
         icon.callback = old.callback;
-        changed = true;
     }
-    if icon.version == 0 && old.version != 0 {
-        icon.version = old.version;
-        changed = true;
-    }
-    changed
+    icon.version = old.version;
 }
 
 /// A program that was running before us sent its icon to Explorer, and may from then on only change it. Such a change can say
@@ -462,6 +469,21 @@ struct Host {
 impl Host {
     fn new(post: Post<Event>, recovering: Arc<AtomicIsize>) -> Self {
         Self { icons: vec![], badges: Badges::new(), progress: HashMap::new(), post, restart: Restart::default(), asked: Asked::default(), retired: vec![], calls: 0, recovering }
+    }
+
+    fn apply_icon(&mut self, r: &Request, image: impl Fn(isize) -> Option<Pixels>) -> Option<(bool, Option<Icon>)> {
+        let Host { icons, restart, retired, .. } = self;
+        let registering = r.what == ADD && icon_index(icons, r).is_none();
+        let changed = apply(icons, r, image, crate::wins::exists, |i| {
+            restart.remember(&i, window_pid);
+            remember_icon(retired, i);
+        })?;
+        if registering {
+            reuse_icon(retired, icons, r);
+        }
+        let fallback =
+            if registering || (r.what <= MODIFY && r.flags & NIF_ICON.0 != 0 && r.hicon == 0) { icon_index(icons, r).map(|i| &icons[i]).filter(|icon| icon.image.is_none()).cloned() } else { None };
+        Some((changed, fallback))
     }
 
     /// The windows to be asked for their icon once more.
@@ -797,26 +819,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 HOST.with_borrow_mut(|host| {
                     let Some(host) = host else { return };
                     cancel_deleted(&host.recovering, &r);
-                    let Host { icons, post, restart, retired, asked, .. } = host;
                     let image = |i| image::from_hicon(HICON(i as _));
-                    let result = apply(&mut *icons, &r, image, crate::wins::exists, |i| {
-                        remember_icon(retired, &i);
-                        restart.remember(&i, window_pid);
-                    });
+                    let result = host.apply_icon(&r, image);
+                    let Host { icons, post, asked, .. } = host;
                     match result {
-                        Some(mut changed) => {
+                        Some((changed, missing)) => {
                             ok = LRESULT(1);
-                            if r.what <= MODIFY {
-                                if let Some(index) = icon_index(icons, &r) {
-                                    let icon = &mut icons[index];
-                                    if reuse_icon(retired, icon) {
-                                        changed = true;
-                                    }
-                                    if icon.image.is_none() && r.flags & NIF_ICON.0 != 0 && r.hicon == 0 {
-                                        fallback = Some(icon.clone());
-                                    }
-                                }
-                            }
+                            fallback = missing;
                             if changed {
                                 events.push((post.clone(), Event::Icons(icons.clone())));
                             }
@@ -1510,43 +1519,71 @@ mod tests {
     }
     #[test]
     fn an_icon_that_returns_without_a_picture_keeps_the_last_picture() {
-        let mut list = vec![];
-        let mut retired = vec![];
-        let go = |l: &mut Vec<Icon>, r: &Request, picture_it: bool, retired: &mut Vec<Icon>| {
-            let image = move |_: isize| picture_it.then_some(Pixels { w: 1, h: 1, bgra: vec![1, 2, 3, 255] });
-            let Some(mut changed) = apply(l, r, image, |_| true, |i| remember_icon(retired, &i)) else {
-                return;
-            };
-            if let Some(index) = icon_index(l, r) {
-                let icon = &mut l[index];
-                if reuse_icon(retired, icon) {
-                    changed = true;
-                }
-            }
-            assert!(changed);
-        };
+        let mut host = Host::new(Arc::new(|_| {}), Arc::new(AtomicIsize::new(0)));
+        let window = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap() };
         let add = || {
             let mut b = wire(ADD, 7, NIF_GUID.0 | NIF_ICON.0 | NIF_TIP.0, "WeCom");
             let mut put = |at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            put(8 + 4, id(window) as u32);
             put(8 + 20, 1234);
             b[8 + 936..8 + 952].copy_from_slice(&0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00u128.to_le_bytes());
             parse(&b).unwrap()
         };
         // The first add has a real icon.
-        go(&mut list, &add(), true, &mut retired);
-        assert!(list[0].available());
+        assert_eq!(host.apply_icon(&add(), |_| Some(Pixels { w: 1, h: 1, bgra: vec![1, 2, 3, 255] })), Some((true, None)));
+        assert!(host.icons[0].available());
+        let original = host.icons[0].clone();
         // WeCom deletes it and adds it again without an image.
         let mut delete = add();
         delete.what = DELETE;
-        go(&mut list, &delete, false, &mut retired);
-        assert!(list.is_empty());
-        assert_eq!(retired.len(), 1);
+        assert_eq!(host.apply_icon(&delete, |_| None), Some((true, None)));
+        assert!(host.icons.is_empty());
+        assert_eq!(host.retired.len(), 1);
         let mut again = add();
         again.hicon = 0;
-        go(&mut list, &again, false, &mut retired);
-        assert!(list[0].available());
-        assert!(list[0].image.is_some());
-        assert_eq!(list[0].tip, "WeCom");
+        again.uid += 1;
+        again.flags &= !NIF_TIP.0;
+        assert_eq!(host.apply_icon(&again, |_| None), Some((true, None)));
+        assert_eq!(host.icons, [Icon { uid: again.uid, ..original }]);
+        assert!(host.retired.is_empty());
+        unsafe { DestroyWindow(window).unwrap() };
+    }
+
+    #[test]
+    fn returning_icons_use_their_identity_and_respect_cleared_fields() {
+        let mut host = Host::new(Arc::new(|_| {}), Arc::new(AtomicIsize::new(0)));
+        let window = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap() };
+        let request = |what, uid, flags| Request { hwnd: id(window), ..parse(&wire(what, uid, flags, "First")).unwrap() };
+        let first = 65537;
+        let second = 65538;
+        let picture = Pixels { w: 1, h: 1, bgra: vec![1, 2, 3, 255] };
+        host.apply_icon(&Request { hicon: 1, ..request(ADD, first, NIF_ICON.0 | NIF_MESSAGE.0 | NIF_TIP.0) }, |_| Some(picture.clone())).unwrap();
+        host.apply_icon(&Request { version: 4, ..request(SETVERSION, first, 0) }, |_| None).unwrap();
+        let original = host.icons[0].clone();
+        host.apply_icon(&request(DELETE, first, 0), |_| None).unwrap();
+        let (_, fallback) = host.apply_icon(&request(ADD, second, NIF_ICON.0), |_| None).unwrap();
+        let other = fallback.unwrap();
+        assert_eq!(other.pin_key, original.pin_key);
+        assert_eq!((other.uid, other.image, other.tip, other.callback, other.version), (second, None, String::new(), 0, 0));
+        host.apply_icon(&request(DELETE, second, 0), |_| None).unwrap();
+        assert_eq!(host.apply_icon(&request(ADD, first, 0), |_| None), Some((true, None)));
+        assert_eq!(host.icons, [original]);
+        let clear = Request { tip: String::new(), callback: 0, ..request(MODIFY, first, NIF_TIP.0 | NIF_MESSAGE.0) };
+        host.apply_icon(&clear, |_| None).unwrap();
+        host.apply_icon(&Request { hicon: 1, ..request(MODIFY, first, NIF_ICON.0) }, |_| Some(picture.clone())).unwrap();
+        assert!(host.icons[0].tip.is_empty());
+        assert_eq!(host.icons[0].callback, 0);
+        host.apply_icon(&request(MODIFY, first, NIF_TIP.0 | NIF_MESSAGE.0), |_| None).unwrap();
+        host.apply_icon(&request(DELETE, first, 0), |_| None).unwrap();
+        host.apply_icon(&Request { what: ADD, ..clear }, |_| None).unwrap();
+        assert!(host.icons[0].tip.is_empty());
+        assert_eq!(host.icons[0].callback, 0);
+        assert_eq!(host.icons[0].image.as_deref(), Some(&picture));
+        host.apply_icon(&request(DELETE, first, 0), |_| None).unwrap();
+        host.retired[0].registered_pid += 1;
+        assert!(host.apply_icon(&request(ADD, first, 0), |_| None).unwrap().1.is_some());
+        assert!(host.icons[0].image.is_none());
+        unsafe { DestroyWindow(window).unwrap() };
     }
     #[test]
     fn a_second_icon_gets_its_own_picture_and_the_last_snapshot_is_current() {
